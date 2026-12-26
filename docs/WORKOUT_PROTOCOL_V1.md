@@ -72,7 +72,9 @@ Explicit request for the current confirmed workout. Payload may be empty.
 }
 ```
 
-The wearable persists an accepted plan locally. While the previous workout is active or has outstanding changes, the newest different plan becomes a pending plan with a deferred acknowledgement. An exact progress ACK releases it when no active session remains. A confirmed finish can also be retained separately so a missing ACK cannot prevent the next workout.
+The wearable persists an accepted plan locally. By default, while the previous workout is active or has outstanding changes, the newest different plan becomes a pending plan with a deferred acknowledgement. An exact progress ACK releases it when no active session remains. A confirmed finish can also be retained separately so a missing ACK cannot prevent the next workout.
+
+The phone can send `handoffPolicy: "replace-active"` on a different plan after the user confirms the switch or enables automatic replacement. This delivery may discard an unfinished workout and cancel its rest timer without waiting for a progress ACK. It never marks an abandoned workout complete. The flag is not persisted. Replaying the same workout preserves its sets. A completed workout still follows the confirmation and retention rules above.
 
 ### `progress` — either direction
 
@@ -169,6 +171,8 @@ General acknowledgement for plan or control messages. Plan delivery uses the fol
 
 A phone can request a round trip by including `confirmAck: true` in a plan. A supporting band echoes that flag and the plan ID in its `ack`. The phone matches the workout and the original message ID, then echoes the ACK's `replyTo` and `status` in a `plan-receipt`. The receipt ends this exchange. Only a matching `progress-ack` can clear pending training data.
 
+Android 0.9.6 can send the replacement instruction in a second plan message without `confirmAck`. When its workout ID, revision and plan ID match the pending or current request, the Band acknowledges acceptance after saving against the original tracked message ID. A delayed receipt for `deferred` cannot confirm `accepted`.
+
 While visible, the band retries an unanswered ACK up to twice at 1.6 second intervals, using a fresh envelope ID and the original `replyTo`. A new plan or a page or connection close cancels retries. With older phones the band only retries an explicit send failure. A valid incoming workout message can restore the reply path before the connection-open notification arrives.
 
 ### Optional rest alert messages
@@ -206,6 +210,6 @@ V1 uses `workoutId + revision + planId` as the full workout identity. `updatedAt
 - On reconnection the wearable sends `hello` followed by its latest `progress` snapshot.
 - The wearable retries pending snapshots while visible and connected, including previously confirmed finishes awaiting acknowledgement.
 - The phone can resend the current `plan` at any time; same-revision delivery is idempotent and acknowledged.
-- If a new plan arrives during an older active workout, the wearable keeps that newest plan in memory as a pending plan for the current app session. If the app closes before handoff, the phone resends its current plan after the next `hello`.
+- If a new plan arrives without an explicit replacement instruction during an older active workout, the wearable keeps that newest plan in memory as a pending plan for the current app session. If the app closes before handoff, the phone resends its current plan after the next `hello`.
 - A completed old workout received after the phone switched plans can still enter Android history through its recovery metadata.
 - Once both sides exchange the current progress and acknowledgement, either client can continue driving the same workout session.

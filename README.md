@@ -4,14 +4,16 @@
 
 ## 当前基线
 
-当前版本为 **0.4.10**（versionCode 23）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.10 仍需真机验收。
+当前版本为 **0.4.11**（versionCode 24）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.11 仍需真机验收。
 
 ```text
-versionName 0.4.10
-versionCode 23
+versionName 0.4.11
+versionCode 24
 package io.github.rogerlang.lianleme
 minPlatformVersion 1200
 ```
+
+0.4.11 修复手环已完成部分组时，手机切换计划后手环一直显示“计划暂存”的问题。使用 Android 0.9.6 在计划页选择另一份计划并点“推送计划”或“去训练”，开启自动覆盖或确认切换后，手环会放弃旧训练的未完成记录并打开新计划。普通同步和重复下发同一份训练仍保留进度。已结束的训练继续按原流程确认和保存。
 
 0.4.10 修复手环先收到计划、后收到连接通知时漏发回执的问题。配合 Android 0.9.5，手环收到相同计划也会显示“收到计划”。手机确认收到回执后显示“双向已通”。手环最多补发两次，超时或失败时会显示对应状态。重发同一计划会保留已经完成的组。组记录仍以对应的进度回执为准。
 
@@ -62,7 +64,7 @@ minPlatformVersion 1200
 - 已识别的目标手环支持完成组、休息结束与训练完成震动反馈
 - Xiaomi `system.interconnect` 双向通道
 - 从 Android 接收并持久化 Planned Workout
-- 训练期间暂存新计划。已结束的训练收到回执或确认完成并单独保存后，手环切换到新计划
+- 训练期间默认暂存新计划。手机明确要求接管时，可直接切换未结束的训练。已结束的训练收到回执或确认完成并单独保存后再切换
 - plan 接收返回 `accepted / deferred` ACK，手机端可识别实际应用状态
 - 手环完成组、撤销、完成训练后回传 progress snapshot
 - 手机端进度变化同步回手环，并回传 `progress-ack`
