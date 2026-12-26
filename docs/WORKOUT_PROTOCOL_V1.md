@@ -35,7 +35,7 @@ Sent when the wearable page initializes or reconnects.
 
 ```json
 {
-  "appVersion": "0.4.3",
+  "appVersion": "0.4.7",
   "planId": "plan-id",
   "workoutId": "workout-id",
   "revision": "workout-revision"
@@ -180,7 +180,9 @@ V1 uses `workoutId + revision + planId` as the full workout identity. `updatedAt
 - Local wearable progress is marked pending until acknowledged and is retained across local storage restore and reconnection.
 - Pending wearable progress is retried while the interconnect remains open.
 - Incoming phone progress is applied only when no wearable progress is waiting for acknowledgement.
-- An older `progress-ack` does not clear a newer pending wearable snapshot.
+- The Band clears pending progress only when the ACK matches the full workout identity and the exact positive timestamp of its saved snapshot.
+- The Band tracks the last applied phone timestamp separately from its own progress clock. Replayed or older phone snapshots cannot rewind the session. A newer phone undo may still reduce the set count.
+- A phone echo with the same completed sets preserves the current rest, local adjustments, RIR picker and undo order. The next set is the first unfinished set in plan order.
 - Phone-origin progress is retained as pending on Android until the wearable returns a matching `progress-ack`; timeout causes retry of the same payload and timestamp.
 - A new plan does not overwrite an active or unacknowledged wearable workout immediately. The wearable keeps the newest incoming plan as a pending plan, sends a deferred plan acknowledgement, republishes current progress, and applies the pending plan when the old session is no longer active and no progress acknowledgement is outstanding.
 - Replayed native messages are idempotent: Android deduplicates envelope IDs in memory and the progress/history layers also deduplicate by progress timestamp and workout identity.
@@ -188,7 +190,8 @@ V1 uses `workoutId + revision + planId` as the full workout identity. `updatedAt
 ## Offline behavior
 
 - The wearable can continue and complete a cached workout without a phone connection.
-- Plan and session state are stored locally on the wearable before local progress is published.
+- Plan and session state are stored locally on the wearable before local progress is published. The Band serializes writes and retries a failed plan delivery without resetting newly entered sets.
+- Local v3 snapshots include optional `planId` and `lastPhoneUpdatedAt` fields. Older v3 snapshots without them still load using the existing workout ID and revision.
 - If the wearable is closed while the RIR picker is visible, the existing state schema restores that picker and the current set without discarding the pending entry.
 - On reconnection the wearable sends `hello` followed by its latest `progress` snapshot.
 - While `syncPending` remains true and the connection is open, the wearable retries progress until the phone sends a matching durable ACK.

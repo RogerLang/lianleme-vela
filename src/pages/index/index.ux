@@ -182,7 +182,7 @@ import transportFactory from '../../common/workout-transport.js'
 var PLAN_KEY = 'lianleme.workout.plan.v1'
 var STATE_KEY = 'lianleme.workout.state.v3'
 var STATE_VERSION = 3
-var APP_VERSION = '0.4.6'
+var APP_VERSION = '0.4.7'
 var PROGRESS_RETRY_MS = 2500
 
 var WORKOUT = runtime.demoWorkout()
@@ -196,6 +196,7 @@ export default {
   private: {
     ready: false,
     pageVisible: false,
+    destroyed: false,
     screen: 'workout',
     editing: false,
     editOriginalWeight: null,
@@ -233,10 +234,18 @@ export default {
     connectionReady: false,
     connectionLabel: '离线',
     completionConfirmed: false,
+    completionSaving: false,
+    saveFailed: false,
     completionSynced: false,
     syncPending: false,
     progressUpdatedAt: 0,
     lastAckUpdatedAt: 0,
+    lastPhoneUpdatedAt: 0,
+    savedProgressAt: 0,
+    planNeedsSave: false,
+    planSaving: false,
+    planAckPending: false,
+    planReplyTo: '',
     pendingPlan: null,
     pendingPlanReplyTo: '',
     doneStatusTitle: '已保存在手环',
@@ -257,6 +266,10 @@ export default {
   },
 
   onHide() {
+    this.suspendPage()
+  },
+
+  suspendPage() {
     this.pageVisible = false
     if (!this.ready) {
       return
@@ -271,22 +284,20 @@ export default {
   },
 
   onDestroy() {
-    this.pageVisible = false
-    if (!this.ready) {
-      return
+    this.suspendPage()
+    this.destroyed = true
+    this.connectionReady = false
+    if (TRANSPORT) {
+      TRANSPORT.stop()
     }
-    if (this.editing) {
-      this.cancelEdit(true)
-    }
-    this.stopRestTimer()
-    this.stopProgressRetry()
-    this.syncRestAlert()
-    this.saveState()
   },
 
   restorePlan() {
     var that = this
     STORE.loadPlan(runtime.demoWorkout(), protocol.normalizePlan, function(plan) {
+      if (that.destroyed) {
+        return
+      }
       WORKOUT = plan
       that.totalSets = runtime.countSets(WORKOUT)
       that.restoreState()
@@ -296,6 +307,9 @@ export default {
   restoreState() {
     var that = this
     STORE.loadState(function(state) {
+      if (that.destroyed) {
+        return
+      }
       var restored = state ? that.applyStoredState(state) : false
       if (!restored) {
         that.resetWorkoutState()
@@ -314,27 +328,22 @@ export default {
       return false
     }
     if (String(state.workoutId || '') !== String(WORKOUT.id || '') ||
-        String(state.revision || '') !== String(WORKOUT.revision || '')) {
+        String(state.revision || '') !== String(WORKOUT.revision || '') ||
+        (state.planId !== undefined && String(state.planId) !== String(WORKOUT.planId || ''))) {
       return false
     }
-    if (!runtime.validSetIndex(WORKOUT, state.exerciseIndex, state.setIndex)) {
-      return false
-    }
-
+    var normalized = runtime.normalizeCompletedRecords(WORKOUT, state.completedRecords)
+    var position = runtime.restorePosition(WORKOUT, state, normalized.completed)
     this.stopRestTimer()
-    this.screen = state.screen === 'rest' || state.screen === 'rir' || state.screen === 'complete' ? state.screen : 'workout'
-    this.exerciseIndex = state.exerciseIndex
-    this.setIndex = state.setIndex
-    this.pendingExerciseIndex = runtime.validSetIndex(WORKOUT, state.pendingExerciseIndex, state.pendingSetIndex)
-      ? state.pendingExerciseIndex
-      : state.exerciseIndex
-    this.pendingSetIndex = runtime.validSetIndex(WORKOUT, state.pendingExerciseIndex, state.pendingSetIndex)
-      ? state.pendingSetIndex
-      : state.setIndex
-    this.completedRecords = Array.isArray(state.completedRecords) ? state.completedRecords : []
+    this.screen = position.screen
+    this.exerciseIndex = position.exerciseIndex
+    this.setIndex = position.setIndex
+    this.pendingExerciseIndex = position.pendingExerciseIndex
+    this.pendingSetIndex = position.pendingSetIndex
+    this.completedRecords = normalized.records
     this.completedSets = this.completedRecords.length
     this.canUndo = this.completedSets > 0
-    this.restEndAt = typeof state.restEndAt === 'number' ? state.restEndAt : 0
+    this.restEndAt = this.screen === 'rest' ? state.restEndAt : 0
     this.restEndNotified = state.restEndNotified === true
     this.restAlertRevision = Number(state.restAlertRevision) ||
       (this.restEndAt > 0 ? runtime.nowMs() : 0)
@@ -346,22 +355,23 @@ export default {
     this.completionSynced = !!state.completionSynced
     this.progressUpdatedAt = Number(state.progressUpdatedAt || state.updatedAt) || runtime.nowMs()
     this.lastAckUpdatedAt = Number(state.lastAckUpdatedAt) || 0
+    this.lastPhoneUpdatedAt = Number(state.lastPhoneUpdatedAt) || 0
+    this.savedProgressAt = this.progressUpdatedAt
     this.syncPending = typeof state.syncPending === 'boolean'
       ? state.syncPending
       : (this.completedRecords.length > 0 && !this.completionSynced)
 
     var plannedSet = WORKOUT.exercises[this.exerciseIndex].sets[this.setIndex]
-    this.currentWeight = state.currentWeight === null || typeof state.currentWeight === 'number'
+    this.currentWeight = position.keepCurrent && (state.currentWeight === null || typeof state.currentWeight === 'number')
       ? state.currentWeight
       : plannedSet.weight
-    this.currentReps = typeof state.currentReps === 'number' ? state.currentReps : plannedSet.reps
+    this.currentReps = position.keepCurrent && typeof state.currentReps === 'number' && state.currentReps > 0
+      ? state.currentReps
+      : plannedSet.reps
     this.refreshCurrentDisplay()
     this.refreshDoneStatus()
 
     if (this.screen === 'rest') {
-      if (!runtime.validSetIndex(WORKOUT, this.pendingExerciseIndex, this.pendingSetIndex) || this.restEndAt <= 0) {
-        return false
-      }
       this.refreshRestPreview()
     }
 
@@ -373,7 +383,7 @@ export default {
   },
 
   markProgressDirty() {
-    this.progressUpdatedAt = runtime.nowMs()
+    this.progressUpdatedAt = Math.max(runtime.nowMs(), this.progressUpdatedAt + 1)
     this.syncPending = true
     if (this.screen === 'complete') {
       this.completionSynced = false
@@ -381,8 +391,41 @@ export default {
   },
 
   saveState(onSaved) {
+    var that = this
+    var plan = WORKOUT
     var state = this.currentStateSnapshot()
-    STORE.saveState(state, onSaved)
+    if (this.planNeedsSave && !this.planSaving) {
+      this.planSaving = true
+      this.persistPlan(function(planSaved) {
+        if (WORKOUT === plan && !that.destroyed) {
+          that.planSaving = false
+          that.planNeedsSave = !planSaved
+        }
+      })
+    }
+    STORE.saveState(state, function(saved) {
+      if (that.destroyed || WORKOUT !== plan) {
+        return
+      }
+      that.saveFailed = !saved
+      if (!saved && that.syncPending) {
+        that.scheduleProgressRetry()
+      }
+      if (saved) {
+        that.savedProgressAt = state.progressUpdatedAt
+        if (that.planAckPending) {
+          that.planAckPending = false
+          that.sendPlanAck(plan, 'accepted', that.planReplyTo, '')
+          vibrator.vibrate({ mode: 'short' })
+        }
+      }
+      if (that.screen === 'complete') {
+        that.refreshDoneStatus()
+      }
+      if (typeof onSaved === 'function') {
+        onSaved(saved)
+      }
+    })
     return state
   },
 
@@ -412,6 +455,10 @@ export default {
     this.syncPending = false
     this.progressUpdatedAt = runtime.nowMs()
     this.lastAckUpdatedAt = 0
+    this.lastPhoneUpdatedAt = 0
+    this.savedProgressAt = this.progressUpdatedAt
+    this.completionSaving = false
+    this.saveFailed = false
     this.refreshDoneStatus()
     this.loadCurrentSet()
   },
@@ -444,6 +491,11 @@ export default {
   },
 
   refreshDoneStatus() {
+    if (this.saveFailed) {
+      this.doneStatusTitle = '手环保存失败'
+      this.doneStatusDetail = '点完成重试'
+      return
+    }
     if (this.completionSynced) {
       this.doneStatusTitle = '已同步到手机'
       this.doneStatusDetail = ''
@@ -514,13 +566,13 @@ export default {
 
   scheduleProgressRetry() {
     this.stopProgressRetry()
-    if (!this.connectionReady || !this.syncPending || !WORKOUT.id || !WORKOUT.revision) {
+    if (!this.pageVisible || !this.connectionReady || !this.syncPending || !WORKOUT.id || !WORKOUT.revision) {
       return
     }
     var that = this
     this.progressRetryTimer = setTimeout(function() {
       that.progressRetryTimer = null
-      if (!that.connectionReady || !that.syncPending) {
+      if (!that.pageVisible || !that.connectionReady || !that.syncPending) {
         return
       }
       that.publishProgress()
@@ -528,7 +580,19 @@ export default {
   },
 
   publishProgress() {
-    if (!WORKOUT.id || !WORKOUT.revision) {
+    if (!this.connectionReady || !WORKOUT.id || !WORKOUT.revision) {
+      return false
+    }
+    if (this.planAckPending || this.savedProgressAt !== this.progressUpdatedAt) {
+      this.scheduleProgressRetry()
+      if (this.saveFailed && !this.planSaving) {
+        var that = this
+        this.saveState(function(saved) {
+          if (saved) {
+            that.publishProgress()
+          }
+        })
+      }
       return false
     }
     var state = this.currentStateSnapshot()
@@ -573,19 +637,16 @@ export default {
   },
 
   applyProgressAck(payload) {
-    payload = payload || {}
-    if (String(payload.workoutId || '') !== String(WORKOUT.id || '') ||
-        String(payload.revision || '') !== String(WORKOUT.revision || '') ||
-        String(payload.planId || '') !== String(WORKOUT.planId || '')) {
+    if (!protocol.progressMatchesPlan(payload, WORKOUT)) {
       return
     }
-    var ackAt = Number(payload.updatedAt) || 0
-    if (ackAt > 0 && ackAt < Number(this.progressUpdatedAt || 0)) {
+    var ackAt = Number(payload.updatedAt)
+    if (!(ackAt > 0) || ackAt !== this.progressUpdatedAt || ackAt !== this.savedProgressAt) {
       return
     }
     this.syncPending = false
     this.stopProgressRetry()
-    this.lastAckUpdatedAt = ackAt || runtime.nowMs()
+    this.lastAckUpdatedAt = ackAt
     if (this.screen === 'complete') {
       this.completionSynced = true
     }
@@ -608,32 +669,49 @@ export default {
       return
     }
 
+    if (!Array.isArray(payload.completedRecords) || progress.completedRecords.some(function(record) {
+      return !runtime.validSetIndex(WORKOUT, record.exerciseIndex, record.setIndex)
+    })) {
+      return
+    }
+    // Phone timestamps order phone snapshots only. A retry must not discard local edits.
+    if (progress.updatedAt > 0 && progress.updatedAt <= this.lastPhoneUpdatedAt) {
+      this.savePhoneProgress(progress)
+      return
+    }
     var normalized = runtime.normalizeCompletedRecords(WORKOUT, progress.completedRecords)
     var records = normalized.records
     var completed = normalized.completed
     var previousCompleted = this.completedRecords.length
     var previousScreen = this.screen
     var next = runtime.firstIncompleteIndices(WORKOUT, completed)
-    // A phone snapshot with the same set progress should preserve the local rest.
-    var keepRest = previousScreen === 'rest' && progress.status === 'active' && next &&
-      next.exerciseIndex === this.pendingExerciseIndex && next.setIndex === this.pendingSetIndex &&
-      records.length === previousCompleted && this.completedRecords.every(function(record) {
+    var sameSets = records.length === previousCompleted && this.completedRecords.every(function(record) {
+      return completed[runtime.recordKey(record.exerciseIndex, record.setIndex)]
+    })
+    // Android enumerates sets in plan order. Keep the band's undo order on an echo.
+    if (sameSets) {
+      records = this.completedRecords.map(function(record) {
         return completed[runtime.recordKey(record.exerciseIndex, record.setIndex)]
       })
-
-    if (!keepRest) {
+    }
+    var keepScreen = previousScreen !== 'complete' && progress.status !== 'complete' && next && sameSets
+    if (!keepScreen) {
       this.clearRest()
     }
     this.stopProgressRetry()
     this.completedRecords = records
     this.completedSets = records.length
     this.canUndo = this.completedSets > 0
-    this.editing = false
-    this.editOriginalWeight = null
-    this.editOriginalReps = 0
-    this.completionConfirmed = false
-    this.progressUpdatedAt = progress.updatedAt || runtime.nowMs()
-    this.lastAckUpdatedAt = this.progressUpdatedAt
+    if (!keepScreen) {
+      this.editing = false
+      this.editOriginalWeight = null
+      this.editOriginalReps = 0
+    }
+    if (previousScreen !== 'complete' || (progress.status !== 'complete' && next)) {
+      this.completionConfirmed = false
+    }
+    this.lastPhoneUpdatedAt = progress.updatedAt || this.lastPhoneUpdatedAt
+    this.progressUpdatedAt = Math.max(runtime.nowMs(), this.progressUpdatedAt + 1)
     this.syncPending = false
 
     if (progress.status === 'complete' || !next) {
@@ -646,7 +724,7 @@ export default {
       this.pendingExerciseIndex = lastExerciseIndex
       this.pendingSetIndex = lastSetIndex
       this.loadCurrentSet()
-    } else if (!keepRest) {
+    } else if (!keepScreen) {
       this.screen = 'workout'
       this.completionSynced = false
       this.exerciseIndex = next.exerciseIndex
@@ -661,16 +739,20 @@ export default {
       this.syncRestAlert()
       vibrator.vibrate({ mode: 'short' })
     }
+    this.savePhoneProgress(progress)
+  },
+
+  savePhoneProgress(progress) {
     var that = this
     this.saveState(function(saved) {
       if (!saved) {
         return
       }
       that.sendEnvelope('progress-ack', {
-        workoutId: String(WORKOUT.id || ''),
-        revision: String(WORKOUT.revision || ''),
-        planId: String(WORKOUT.planId || ''),
-        updatedAt: that.progressUpdatedAt
+        workoutId: progress.workoutId,
+        revision: progress.revision,
+        planId: progress.planId,
+        updatedAt: progress.updatedAt
       })
       that.tryApplyPendingPlan()
     })
@@ -699,23 +781,11 @@ export default {
     WORKOUT = plan
     this.totalSets = runtime.countSets(WORKOUT)
     this.resetWorkoutState()
-    var that = this
-    this.persistPlan(function(planSaved) {
-      if (!planSaved) {
-        that.pendingPlan = plan
-        that.pendingPlanReplyTo = String(replyTo || '')
-        return
-      }
-      that.saveState(function(stateSaved) {
-        if (!stateSaved) {
-          that.pendingPlan = plan
-          that.pendingPlanReplyTo = String(replyTo || '')
-          return
-        }
-        vibrator.vibrate({ mode: 'short' })
-        that.sendPlanAck(plan, 'accepted', replyTo, '')
-      })
-    })
+    this.planNeedsSave = true
+    this.planSaving = false
+    this.planAckPending = true
+    this.planReplyTo = String(replyTo || '')
+    this.saveState()
   },
 
   tryApplyPendingPlan() {
@@ -740,8 +810,12 @@ export default {
 
     var same = protocol.samePlan(WORKOUT, plan)
     if (same) {
-      if (this.pendingPlan && protocol.samePlan(this.pendingPlan, plan)) {
-        this.installIncomingPlan(plan, replyTo)
+      if (this.planAckPending) {
+        // Retry the existing workout in place, including any sets entered since delivery.
+        this.planReplyTo = String(replyTo || '')
+        if (this.saveFailed && !this.planSaving) {
+          this.saveState()
+        }
         return
       }
       this.sendPlanAck(plan, 'accepted', replyTo, '')
@@ -810,7 +884,7 @@ export default {
   },
 
   getNextIndices() {
-    return runtime.getNextIndices(WORKOUT, this.exerciseIndex, this.setIndex)
+    return runtime.getNextIndices(WORKOUT, this.exerciseIndex, this.setIndex, this.completedRecords)
   },
 
   toggleEdit() {
@@ -1066,9 +1140,9 @@ export default {
     this.restEndAt = Math.max(now, baseEnd + deltaSeconds * 1000)
     this.restEndNotified = false
     this.advanceRestAlert()
-    this.syncRestAlert()
     this.startRestTimer()
     if (this.restRemaining > 0) {
+      this.syncRestAlert()
       this.saveState()
     }
   },
@@ -1138,7 +1212,7 @@ export default {
   terminateAfterSave() {
     var that = this
     setTimeout(function() {
-      if (that.screen !== 'complete') {
+      if (that.destroyed || that.screen !== 'complete' || !that.completionConfirmed) {
         return
       }
       try {
@@ -1150,25 +1224,31 @@ export default {
   },
 
   confirmWorkoutComplete() {
-    if (this.screen !== 'complete') {
+    if (this.screen !== 'complete' || this.completionSaving) {
       return
     }
-    if (!this.completionConfirmed) {
-      this.completionConfirmed = true
-      var that = this
-      this.saveState(function(saved) {
-        if (!saved) {
-          return
-        }
-        if (!that.completionSynced) {
-          that.publishProgress()
-        }
-        vibrator.vibrate({ mode: 'short' })
-        that.terminateAfterSave()
-      })
+    if (this.completionConfirmed && !this.saveFailed) {
+      this.terminateAfterSave()
       return
     }
-    this.terminateAfterSave()
+    this.completionSaving = true
+    this.completionConfirmed = true
+    var that = this
+    this.saveState(function(saved) {
+      that.completionSaving = false
+      if (that.screen !== 'complete') {
+        return
+      }
+      if (!saved) {
+        that.completionConfirmed = false
+        return
+      }
+      if (!that.completionSynced) {
+        that.publishProgress()
+      }
+      vibrator.vibrate({ mode: 'short' })
+      that.terminateAfterSave()
+    })
   }
 }
 </script>

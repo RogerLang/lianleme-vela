@@ -37,12 +37,13 @@ function create(storage, options) {
           onDone(null)
           return
         }
+        var state = null
         try {
-          onDone(JSON.parse(data))
+          state = JSON.parse(data)
         } catch (error) {
           console.log('Vela workout state parse failed: ' + error)
-          onDone(null)
         }
+        onDone(state)
       },
       fail: function(data, code) {
         console.log('Vela workout state read failed: ' + code)
@@ -51,38 +52,58 @@ function create(storage, options) {
     })
   }
 
-  function saveState(state, onSaved) {
-    storage.set({
-      key: stateKey,
-      value: JSON.stringify(state),
-      success: function() {
-        if (typeof onSaved === 'function') {
-          onSaved(true)
+  // Serialize at enqueue time. Only one device write may be outstanding.
+  var writes = []
+  var planSaved = true
+
+  function writeNext() {
+    var item = writes[0]
+    function finish(saved) {
+      try {
+        if (typeof item.onSaved === 'function') {
+          item.onSaved(saved)
         }
+      } finally {
+        writes.shift()
+        if (writes.length) {
+          writeNext()
+        }
+      }
+    }
+    // A failed plan must not orphan its state or overwrite the previous workout.
+    if (item.key === stateKey && !planSaved) {
+      finish(false)
+      return
+    }
+    storage.set({
+      key: item.key,
+      value: item.value,
+      success: function() {
+        finish(true)
       },
       fail: function(data, code) {
-        console.log('Vela workout state save failed: ' + code)
-        if (typeof onSaved === 'function') {
-          onSaved(false)
-        }
+        console.log('Vela workout save failed: ' + code)
+        finish(false)
       }
     })
   }
 
+  function enqueue(key, value, onSaved) {
+    writes.push({ key: key, value: JSON.stringify(value), onSaved: onSaved })
+    if (writes.length === 1) {
+      writeNext()
+    }
+  }
+
+  function saveState(state, onSaved) {
+    enqueue(stateKey, state, onSaved)
+  }
+
   function savePlan(plan, onSaved) {
-    storage.set({
-      key: planKey,
-      value: JSON.stringify(plan),
-      success: function() {
-        if (typeof onSaved === 'function') {
-          onSaved(true)
-        }
-      },
-      fail: function(data, code) {
-        console.log('Vela workout plan save failed: ' + code)
-        if (typeof onSaved === 'function') {
-          onSaved(false)
-        }
+    enqueue(planKey, plan, function(saved) {
+      planSaved = saved
+      if (typeof onSaved === 'function') {
+        onSaved(saved)
       }
     })
   }
