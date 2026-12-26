@@ -4,14 +4,16 @@
 
 ## 当前基线
 
-当前版本为 **0.4.8**（versionCode 21）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.8 仍需真机验收。
+当前版本为 **0.4.9**（versionCode 22）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.9 仍需真机验收。
 
 ```text
-versionName 0.4.8
-versionCode 21
+versionName 0.4.9
+versionCode 22
 package io.github.rogerlang.lianleme
 minPlatformVersion 1200
 ```
+
+0.4.9 修复上次训练缺少手机回执时，重新打开应用仍停在“训练完成”、无法接收新计划的问题。已确认完成的记录会单独暂存并继续补发。尚未确认时，收到新计划后仍可撤销最后一组，也可点“完成”保存并切换。手环存储失败时保留旧训练，允许重试。
 
 0.4.8 修复手环模拟器点击“调整本组”和“完成本组”时触发系统重启的问题。启动后通过 [设备信息接口](https://iot.mi.com/vela/quickapp/zh/features/basic/device.html) 在本地识别目标机型。只有型号或产品代号匹配小米手环 9 Pro 且分辨率为 336 × 480 时，才会请求[短震或长震](https://iot.mi.com/vela/quickapp/zh/features/system/vibrator.html)。模拟器、信息缺失及未识别设备跳过震动，训练、计时和保存仍可继续。最后一组只请求一次训练完成长震。
 
@@ -58,7 +60,7 @@ minPlatformVersion 1200
 - 已识别的目标手环支持完成组、休息结束与训练完成震动反馈
 - Xiaomi `system.interconnect` 双向通道
 - 从 Android 接收并持久化 Planned Workout
-- 新计划与旧训练冲突时暂存最新 plan，并在旧进度确认后自动交接
+- 训练期间暂存新计划。已结束的训练收到回执或确认完成并单独保存后，手环切换到新计划
 - plan 接收返回 `accepted / deferred` ACK，手机端可识别实际应用状态
 - 手环完成组、撤销、完成训练后回传 progress snapshot
 - 手机端进度变化同步回手环，并回传 `progress-ack`

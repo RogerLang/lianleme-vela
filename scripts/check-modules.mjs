@@ -486,6 +486,187 @@ test('deferred plan waits for the exact ACK and takes over after completion', ()
   assert.equal(JSON.parse(storageData.get(planKey)).id, newPlan.id)
 })
 
+const completionsKey = 'lianleme.workout.completions.v1'
+const nextPlan = { ...restPlan, id: 'next-workout', revision: 'r2' }
+
+function reopenBand(overrides = {}) {
+  const conn = {}
+  const sent = []
+  const band = openPage(conn, sent, overrides)
+  conn.onopen()
+  return { band, conn, sent }
+}
+
+function finishOffline() {
+  const { band } = startSession({ plan: workingPlan })
+  band.finishCurrentSet(2)
+  const before = band.currentStateSnapshot()
+  band.confirmWorkoutComplete()
+  band.onDestroy()
+  return protocol.progressPayload(workingPlan, before)
+}
+
+test('a confirmed v3 completion survives a missing ACK, a new plan and a second reboot', () => {
+  const previous = finishOffline()
+  // Older installations do not have the optional state.planId field.
+  const legacy = JSON.parse(storageData.get(restStateKey))
+  delete legacy.planId
+  storageData.set(restStateKey, JSON.stringify(legacy))
+  const { band, conn, sent } = reopenBand()
+  assert.equal(band.doneStatusTitle, '正在同步到手机')
+  conn.onmessage({ data: JSON.stringify(protocol.envelope('plan', nextPlan)) })
+  assert.equal(band.screen, 'workout')
+  assert.equal(band.completedSets, 0)
+  assert.equal(sent.filter(m => m.type === 'ack').at(-1).payload.status, 'accepted')
+  assert.equal(JSON.parse(storageData.get(planKey)).id, nextPlan.id)
+  assert.deepEqual(JSON.parse(storageData.get(completionsKey)), [previous])
+  band.finishCurrentSet(1)
+  band.onDestroy()
+
+  const second = reopenBand()
+  const recovered = second.sent.find(m => m.type === 'progress' && m.payload.status === 'complete')
+  assert.deepEqual(JSON.parse(JSON.stringify(recovered.payload)), previous)
+  const active = second.band.currentStateSnapshot()
+  for (const bad of [{ updatedAt: 0 }, { updatedAt: previous.updatedAt + 1 }, { planId: 'wrong' }, { revision: 'wrong' }]) {
+    second.band.applyProgressAck({ ...previous, ...bad })
+    assert.equal(JSON.parse(storageData.get(completionsKey)).length, 1)
+  }
+  second.band.applyProgressAck(previous)
+  assert.deepEqual(JSON.parse(storageData.get(completionsKey)), [])
+  assert.equal(second.band.syncPending, true)
+  assert.deepEqual(second.band.currentStateSnapshot(), active)
+  second.band.onDestroy()
+  assert.ok(!reopenBand().sent.some(m => m.type === 'progress' && m.payload.workoutId === previous.workoutId))
+})
+
+test('an unconfirmed completion keeps undo until Finish and then opens the requested plan without exiting', () => {
+  let exits = 0
+  const { band } = startSession({ plan: workingPlan, app: { terminate() { exits++ } },
+    timeout(fn, delay) { if (delay === 120) fn(); return 1 } })
+  band.finishCurrentSet(1)
+  band.applyIncomingPlan(nextPlan, 'first')
+  assert.equal(band.screen, 'complete')
+  assert.equal(band.canUndo, true)
+  assert.match(band.doneStatusDetail, /完成/)
+  assert.equal(storageData.has(completionsKey), false)
+  band.confirmWorkoutComplete()
+  assert.equal(exits, 0)
+  assert.equal(band.screen, 'workout')
+  assert.equal(JSON.parse(storageData.get(planKey)).id, nextPlan.id)
+  assert.equal(JSON.parse(storageData.get(completionsKey))[0].completedRecords[0].actualRir, 1)
+})
+
+test('retain before replacement, retry a failed archive, and only accept the latest durable plan', () => {
+  const previous = finishOffline()
+  const storage = delayedStorage()
+  const { band, sent } = reopenBand({ storage })
+  const accepted = () => sent.filter(m => m.type === 'ack' && m.payload.status === 'accepted')
+  band.applyIncomingPlan(nextPlan, 'first')
+  assert.equal(accepted().length, 0)
+  assert.equal(band.screen, 'complete')
+  storage.finish(false)
+  assert.equal(JSON.parse(storageData.get(planKey)).id, workingPlan.id)
+  assert.equal(band.syncPending, true)
+  assert.equal(band.screen, 'complete')
+  assert.match(band.doneStatusTitle, /失败/)
+  band.confirmWorkoutComplete()
+  band.applyIncomingPlan({ ...nextPlan, id: 'latest' }, 'last')
+  storage.finish()
+  assert.deepEqual(JSON.parse(storageData.get(completionsKey)), [previous])
+  assert.equal(JSON.parse(storageData.get(planKey)).id, workingPlan.id)
+  storage.finish()
+  assert.equal(accepted().length, 0)
+  storage.finish()
+  assert.equal(accepted().length, 1)
+  assert.equal(accepted()[0].payload.replyTo, 'last')
+  assert.equal(JSON.parse(storageData.get(restStateKey)).workoutId, 'latest')
+})
+
+test('a replacement flag cannot archive an active workout or reset the completed workout on a duplicate plan', () => {
+  const { band } = startSession()
+  band.finishCurrentSet(2)
+  band.applyIncomingPlan({ ...nextPlan, handoffPolicy: 'replace-active' }, 'active')
+  assert.equal(band.screen, 'rest')
+  assert.equal(storageData.has(completionsKey), false)
+  finishOffline()
+  const { band: old } = reopenBand()
+  old.applyIncomingPlan({ ...workingPlan, handoffPolicy: 'replace-active' }, 'same')
+  assert.equal(old.screen, 'complete')
+  assert.equal(old.completedSets, 1)
+  assert.equal(storageData.has(completionsKey), false)
+})
+
+test('two missing ACKs rotate independently and cannot be erased by a replay or a failed removal', () => {
+  const first = finishOffline()
+  const second = { ...workingPlan, id: 'second', revision: 'r2' }
+  const { band } = reopenBand()
+  band.applyIncomingPlan(second, 'second')
+  band.finishCurrentSet(3)
+  const later = protocol.progressPayload(second, band.currentStateSnapshot())
+  band.confirmWorkoutComplete()
+  band.applyIncomingPlan(nextPlan, 'third')
+  band.onDestroy()
+  const held = () => JSON.parse(storageData.get(completionsKey))
+  assert.deepEqual(held(), [first, later])
+  const storage = delayedStorage()
+  const resumed = reopenBand({ storage })
+  resumed.band.retryCompletion()
+  const previousIds = resumed.sent.filter(m => m.type === 'progress' && m.payload.status === 'complete')
+    .map(m => m.payload.workoutId)
+  assert.deepEqual(previousIds, [first.workoutId, later.workoutId])
+  resumed.band.applyIncomingPlan(workingPlan, 'stale')
+  assert.equal(resumed.band.currentStateSnapshot().workoutId, nextPlan.id)
+  resumed.band.applyProgressAck(later)
+  storage.finish(false)
+  assert.deepEqual(held(), [first, later])
+  resumed.band.applyProgressAck(later)
+  resumed.band.applyProgressAck(first)
+  storage.finish()
+  assert.deepEqual(held(), [first])
+  storage.finish()
+  assert.deepEqual(held(), [])
+})
+
+test('a late live ACK during the archive write cannot leave a duplicate or replace the next state', () => {
+  const first = finishOffline()
+  const storage = delayedStorage()
+  const { band, sent } = reopenBand({ storage })
+  band.applyIncomingPlan(nextPlan, 'new')
+  band.applyProgressAck(first)
+  while (storage.count) storage.finish()
+  assert.equal(band.screen, 'workout')
+  assert.equal(JSON.parse(storageData.get(restStateKey)).workoutId, nextPlan.id)
+  assert.deepEqual(JSON.parse(storageData.get(completionsKey)), [])
+  assert.equal(sent.filter(m => m.type === 'ack' && m.payload.status === 'accepted').length, 1)
+})
+
+test('interrupted handoff reuses the saved finish and never overwrites unreadable recovery data', () => {
+  const first = finishOffline()
+  const storage = delayedStorage()
+  const { band } = reopenBand({ storage })
+  band.applyIncomingPlan(nextPlan, 'interrupted')
+  storage.finish()
+  assert.equal(JSON.parse(storageData.get(planKey)).id, first.workoutId)
+  assert.deepEqual(JSON.parse(storageData.get(completionsKey)), [first])
+  // Simulate power loss after archiving but before the new plan write.
+  const resumed = reopenBand()
+  resumed.band.applyIncomingPlan(nextPlan, 'retry')
+  assert.deepEqual(JSON.parse(storageData.get(completionsKey)), [first])
+  assert.equal(resumed.band.screen, 'workout')
+
+  finishOffline()
+  storageData.set(completionsKey, 'truncated')
+  const unavailable = reopenBand()
+  unavailable.band.applyIncomingPlan(nextPlan, 'other')
+  assert.equal(unavailable.band.screen, 'complete')
+  assert.equal(storageData.get(completionsKey), 'truncated')
+  assert.equal(unavailable.band.archiveFailed, true)
+  storageData.set(completionsKey, '[]')
+  unavailable.band.confirmWorkoutComplete()
+  assert.equal(unavailable.band.screen, 'workout')
+  assert.equal(JSON.parse(storageData.get(completionsKey)).length, 1)
+})
+
 test('late connection probes cannot undo a more recent open or close', () => {
   let probe
   let ready = 0

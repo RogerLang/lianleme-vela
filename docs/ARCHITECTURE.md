@@ -37,6 +37,7 @@ Owns all direct `system.storage` reads and writes for:
 
 - `lianleme.workout.plan.v1`
 - `lianleme.workout.state.v3`
+- `lianleme.workout.completions.v1` for confirmed finishes retained during a plan switch
 
 The page provides the current plan/state and receives parsed values or save completion callbacks. Storage schema version remains v3 across the 0.4.5 refactor.
 
@@ -84,7 +85,7 @@ The 2026-09-10 regression validated the refactored runtime/store/transport owner
 ## Durability constraints
 
 - wearable local progress is persisted before it is considered recoverable
-- unacknowledged local progress remains `syncPending` and retries while connected
+- pending live progress uses `syncPending`. A confirmed finish saved separately during handoff keeps its original timestamp and retries independently until acknowledged
 - incoming phone progress is persisted before the wearable returns `progress-ack`
 - a new plan is deferred while active or unacknowledged local work must be protected
 - deferred plans apply after the prior local session reaches a safe handoff point

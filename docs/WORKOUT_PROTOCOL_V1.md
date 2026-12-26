@@ -72,7 +72,7 @@ Explicit request for the current confirmed workout. Payload may be empty.
 }
 ```
 
-The wearable persists an accepted plan locally. A different workout identity is accepted immediately when there is no active or unacknowledged local progress. If local work is still active or waiting for a progress acknowledgement, the wearable keeps the newest incoming plan as a pending plan, acknowledges the delivery with `status: "deferred"`, republishes its current progress, and applies the pending plan automatically when the old local session is safe to hand off.
+The wearable persists an accepted plan locally. While the previous workout is active or has outstanding changes, the newest different plan becomes a pending plan with a deferred acknowledgement. An exact progress ACK releases it when no active session remains. A confirmed finish can also be retained separately so a missing ACK cannot prevent the next workout.
 
 ### `progress` — either direction
 
@@ -122,7 +122,7 @@ Both clients use the same progress snapshot shape. The wearable sends a snapshot
 
 `status` is `ready`, `active`, or `complete`. A receiver applies live session state only when `workoutId`, `revision`, and `planId` match its current workout. The wearable derives its next visible set from the received `completedRecords` and enters the completion screen when the received progress is complete.
 
-The Android bridge is the single owner of wearable progress acknowledgement for both live messages and messages drained from the native startup queue. Progress for another workout identity is first written to the Android IndexedDB durable inbox. Complete snapshots with recovery metadata are then imported idempotently into training history and removed from the inbox. Unresolved snapshots remain retained; the inbox has no fixed-size silent eviction path.
+The Android bridge owns the progress acknowledgement for both live messages and messages drained from the native startup queue. For a different workout, a successful IndexedDB inbox write is sufficient to acknowledge the snapshot. Complete snapshots with recovery metadata can then be imported idempotently into training history. A failed import leaves the snapshot available for retry. The inbox does not silently evict older entries.
 
 ### `progress-ack` — either direction
 
@@ -141,7 +141,11 @@ For wearable -> phone progress, Android writes the current draft to IndexedDB be
 
 For phone -> wearable progress, the Vela app writes its resulting state through `system.storage` before sending `progress-ack`. The Android sender keeps the snapshot pending until that ACK arrives and retries the same snapshot after an ACK timeout.
 
-The wearable keeps `syncPending` while local progress has not yet been acknowledged. During that period, incoming phone progress does not replace the pending local snapshot; the wearable republishes its current progress instead. Local wearable progress is retried periodically while the connection remains available. Once the acknowledgement arrives, the retry stops and a pending plan may be applied automatically if there is no active local workout left to protect.
+The wearable keeps `syncPending` for outstanding progress in the current workout. While it is set, incoming phone progress cannot replace the local snapshot. The wearable republishes that snapshot until it receives an exact ACK or stores a confirmed finish separately for handoff.
+
+If a different plan arrives before the user confirms a finish, the completion screen keeps the undo action. Confirming the finish saves the complete V1 payload, including exercise metadata, records and its original timestamp, under `lianleme.workout.completions.v1` before the new plan can replace the old one. A read or write failure keeps the original workout in place. The wearable acknowledges the new plan only after both the plan and its initial state are saved.
+
+While visible and connected, the wearable retries retained finishes on reconnect and every 15 seconds in rotation. Only an exact ACK removes a retained finish. An ACK for another workout cannot release the live workout's pending edits. A repeated plan with the identity of a retained finish cannot restart that workout.
 
 ### `ack` — either direction
 
@@ -184,7 +188,7 @@ V1 uses `workoutId + revision + planId` as the full workout identity. `updatedAt
 - The Band tracks the last applied phone timestamp separately from its own progress clock. Replayed or older phone snapshots cannot rewind the session. A newer phone undo may still reduce the set count.
 - A phone echo with the same completed sets preserves the current rest, local adjustments, RIR picker and undo order. The next set is the first unfinished set in plan order.
 - Phone-origin progress is retained as pending on Android until the wearable returns a matching `progress-ack`; timeout causes retry of the same payload and timestamp.
-- A new plan does not overwrite an active or unacknowledged wearable workout immediately. The wearable keeps the newest incoming plan as a pending plan, sends a deferred plan acknowledgement, republishes current progress, and applies the pending plan when the old session is no longer active and no progress acknowledgement is outstanding.
+- A new plan never discards pending work. Active workouts remain protected. A pending plan can take over after a matching ACK ends the wait or a confirmed finish has been durably retained for separate delivery.
 - Replayed native messages are idempotent: Android deduplicates envelope IDs in memory and the progress/history layers also deduplicate by progress timestamp and workout identity.
 
 ## Offline behavior
@@ -194,7 +198,7 @@ V1 uses `workoutId + revision + planId` as the full workout identity. `updatedAt
 - Local v3 snapshots include optional `planId` and `lastPhoneUpdatedAt` fields. Older v3 snapshots without them still load using the existing workout ID and revision.
 - If the wearable is closed while the RIR picker is visible, the existing state schema restores that picker and the current set without discarding the pending entry.
 - On reconnection the wearable sends `hello` followed by its latest `progress` snapshot.
-- While `syncPending` remains true and the connection is open, the wearable retries progress until the phone sends a matching durable ACK.
+- The wearable retries pending snapshots while visible and connected, including previously confirmed finishes awaiting acknowledgement.
 - The phone can resend the current `plan` at any time; same-revision delivery is idempotent and acknowledged.
 - If a new plan arrives during an older active workout, the wearable keeps that newest plan in memory as a pending plan for the current app session. If the app closes before handoff, the phone resends its current plan after the next `hello`.
 - A completed old workout received after the phone switched plans can still enter Android history through its recovery metadata.
