@@ -187,7 +187,7 @@ import hapticsFactory from '../../common/workout-haptics.js'
 var PLAN_KEY = 'lianleme.workout.plan.v1'
 var STATE_KEY = 'lianleme.workout.state.v3'
 var STATE_VERSION = 3
-var APP_VERSION = '0.4.10'
+var APP_VERSION = '0.4.11'
 var PROGRESS_RETRY_MS = 2500
 var COMPLETION_RETRY_MS = 15000
 
@@ -977,13 +977,22 @@ export default {
       return
     }
 
-    this.stopPlanReply()
-    this.receiptRequest = payload.confirmAck === true ? String(replyTo || '') : ''
     var same = protocol.samePlan(WORKOUT, plan)
+    var replaceActive = payload.handoffPolicy === 'replace-active'
+    // Android 0.9.6 can send the grant separately. It tracks the first plan's
+    // message ID, including when that plan was deferred or is still saving.
+    var trackedId = same ? this.planReplyTo
+      : (protocol.samePlan(this.pendingPlan, plan) ? this.pendingPlanReplyTo : '')
+    this.stopPlanReply()
+    if (replaceActive && payload.confirmAck !== true && trackedId && trackedId === this.receiptRequest) {
+      replyTo = trackedId
+    } else {
+      this.receiptRequest = payload.confirmAck === true ? String(replyTo || '') : ''
+    }
     if (same) {
+      this.planReplyTo = String(replyTo || '')
       if (this.planAckPending) {
         // Retry the existing workout in place, including any sets entered since delivery.
-        this.planReplyTo = String(replyTo || '')
         if (this.saveFailed && !this.planSaving) {
           this.saveState()
         }
@@ -999,6 +1008,12 @@ export default {
     if (STORE.hasCompletion(plan)) {
       // A replay of a retired plan is not a new workout.
       this.sendPlanAck(plan, 'deferred', replyTo, 'sync-pending')
+      return
+    }
+    // Only a phone-authorized handoff may abandon unfinished sets. A finish
+    // must still follow the normal confirmation and durable archive path.
+    if (replaceActive && this.screen !== 'complete' && !this.archiving && !this.completionSaving) {
+      this.installIncomingPlan(plan, replyTo)
       return
     }
     var activeLocalSession = this.hasActiveLocalSession()
