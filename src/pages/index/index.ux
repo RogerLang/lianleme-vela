@@ -3,7 +3,7 @@
     <div if="{{ ready }}" class="app-shell">
       <div class="topbar">
         <text class="brand">练了么</text>
-        <text if="{{ screen === 'workout' }}" class="top-progress">{{ connectionLabel }} · {{ setProgress }}</text>
+        <text if="{{ screen === 'workout' || screen === 'rest' }}" class="top-progress">{{ connectionLabel }} · {{ setProgress }}</text>
       </div>
 
       <div if="{{ screen === 'workout' }}" class="screen workout-screen">
@@ -187,7 +187,7 @@ import hapticsFactory from '../../common/workout-haptics.js'
 var PLAN_KEY = 'lianleme.workout.plan.v1'
 var STATE_KEY = 'lianleme.workout.state.v3'
 var STATE_VERSION = 3
-var APP_VERSION = '0.4.11'
+var APP_VERSION = '0.4.12'
 var PROGRESS_RETRY_MS = 2500
 var COMPLETION_RETRY_MS = 15000
 
@@ -248,6 +248,8 @@ export default {
     saveFailed: false,
     completionSynced: false,
     syncPending: false,
+    pendingUndoKeys: [],
+    pendingPhoneKeys: [],
     progressUpdatedAt: 0,
     lastAckUpdatedAt: 0,
     lastPhoneUpdatedAt: 0,
@@ -390,6 +392,11 @@ export default {
       ? state.syncPending
       : (this.completedRecords.length > 0 && !this.completionSynced)
 
+    this.pendingUndoKeys = this.syncPending && Array.isArray(state.pendingUndoKeys)
+      ? state.pendingUndoKeys.slice(0, this.totalSets) : []
+    this.pendingPhoneKeys = this.syncPending && Array.isArray(state.pendingPhoneKeys)
+      ? state.pendingPhoneKeys.slice(0, this.totalSets) : []
+
     var plannedSet = WORKOUT.exercises[this.exerciseIndex].sets[this.setIndex]
     this.currentWeight = position.keepCurrent && (state.currentWeight === null || typeof state.currentWeight === 'number')
       ? state.currentWeight
@@ -414,6 +421,9 @@ export default {
   markProgressDirty() {
     this.progressUpdatedAt = Math.max(runtime.nowMs(), this.progressUpdatedAt + 1)
     this.syncPending = true
+    if (this.connectionReady) {
+      this.connectionLabel = '等待回执'
+    }
     if (this.screen === 'complete') {
       this.completionSynced = false
     }
@@ -483,6 +493,8 @@ export default {
     this.completionConfirmed = false
     this.completionSynced = false
     this.syncPending = false
+    this.pendingUndoKeys = []
+    this.pendingPhoneKeys = []
     this.progressUpdatedAt = runtime.nowMs()
     this.lastAckUpdatedAt = 0
     this.lastPhoneUpdatedAt = 0
@@ -519,7 +531,7 @@ export default {
   },
 
   refreshConnectionLabels() {
-    this.connectionLabel = this.connectionReady ? '手机已连' : '离线'
+    this.connectionLabel = this.connectionReady ? (this.syncPending ? '等待回执' : '手机已连') : '离线'
     this.refreshDoneStatus()
   },
 
@@ -731,6 +743,8 @@ export default {
       return
     }
     this.syncPending = false
+    this.pendingUndoKeys = []
+    this.pendingPhoneKeys = []
     this.connectionLabel = '已同步'
     this.stopProgressRetry()
     this.lastAckUpdatedAt = ackAt
@@ -752,14 +766,13 @@ export default {
     if (!progress || !protocol.progressMatchesPlan(progress, WORKOUT)) {
       return
     }
-    if (this.syncPending) {
-      this.publishProgress()
-      return
-    }
-
     if (!Array.isArray(payload.completedRecords) || progress.completedRecords.some(function(record) {
       return !runtime.validSetIndex(WORKOUT, record.exerciseIndex, record.setIndex)
     })) {
+      return
+    }
+    if (this.syncPending) {
+      this.mergePendingProgress(progress)
       return
     }
     // Phone timestamps order phone snapshots only. A retry must not discard local edits.
@@ -823,11 +836,60 @@ export default {
     }
 
     this.refreshDoneStatus()
+    if (!sameSets && this.connectionReady) {
+      this.connectionLabel = '收到进度'
+    }
     if (this.completedRecords.length !== previousCompleted || this.screen !== previousScreen) {
       this.syncRestAlert()
       HAPTICS.pulse('short')
     }
     this.savePhoneProgress(progress)
+  },
+
+  mergePendingProgress(progress) {
+    if (!(progress.updatedAt > this.lastPhoneUpdatedAt)) {
+      this.publishProgress()
+      return
+    }
+    // Remember even a conflicting snapshot. A retry after our ACK must not
+    // roll back the local set, its RIR or an undo that the phone hasn't seen.
+    this.lastPhoneUpdatedAt = progress.updatedAt
+    var merged = runtime.mergePendingRecords(WORKOUT, this.completedRecords,
+      this.pendingUndoKeys, this.pendingPhoneKeys, progress.completedRecords)
+    if (this.screen !== 'complete' && (merged.removed || merged.records.length > this.completedRecords.length)) {
+      this.pendingPhoneKeys = merged.phoneKeys
+      this.completedRecords = merged.records
+      this.completedSets = merged.records.length
+      this.setProgress = this.completedSets + ' / ' + this.totalSets
+      this.canUndo = this.completedSets > 0
+      this.markProgressDirty()
+      var next = runtime.firstIncompleteIndices(WORKOUT, merged.completed)
+      if (!next) {
+        this.finishWorkout()
+        return
+      }
+      this.pendingExerciseIndex = next.exerciseIndex
+      this.pendingSetIndex = next.setIndex
+      if (this.screen === 'rest') {
+        this.refreshRestPreview()
+      } else if (merged.completed[runtime.recordKey(this.exerciseIndex, this.setIndex)] ||
+        (merged.removed && this.screen === 'workout' && !this.editing)) {
+        this.screen = 'workout'
+        this.editing = false
+        this.exerciseIndex = next.exerciseIndex
+        this.setIndex = next.setIndex
+        this.loadCurrentSet()
+      } else {
+        this.updateNextHint()
+      }
+    }
+    // Send the durable merge back. Only its own progress ACK can release it.
+    var that = this
+    this.saveState(function(saved) {
+      if (saved && that.syncPending) {
+        that.publishProgress()
+      }
+    })
   },
 
   savePhoneProgress(progress) {
@@ -1361,6 +1423,11 @@ export default {
 
     this.clearRest()
     var record = this.completedRecords[this.completedRecords.length - 1]
+    var key = runtime.recordKey(record.exerciseIndex, record.setIndex)
+    this.pendingPhoneKeys = this.pendingPhoneKeys.filter(function(item) { return item !== key })
+    if (this.pendingUndoKeys.indexOf(key) === -1) {
+      this.pendingUndoKeys.push(key)
+    }
     this.completedRecords = this.completedRecords.slice(0, this.completedRecords.length - 1)
     this.completedSets = this.completedRecords.length
     this.canUndo = this.completedSets > 0
