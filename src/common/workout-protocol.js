@@ -158,8 +158,8 @@ function normalizeProgress(value) {
     completedRecords: records.map(function(record) {
       record = record || {}
       return {
-        exerciseIndex: Math.max(0, Math.floor(Number(record.exerciseIndex) || 0)),
-        setIndex: Math.max(0, Math.floor(Number(record.setIndex) || 0)),
+        exerciseIndex: numberOrNull(record.exerciseIndex),
+        setIndex: numberOrNull(record.setIndex),
         plannedWeight: numberOrNull(record.plannedWeight),
         plannedReps: numberOrNull(record.plannedReps),
         actualWeight: numberOrNull(record.actualWeight),

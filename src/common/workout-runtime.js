@@ -88,7 +88,8 @@ function countSets(workout) {
 }
 
 function validSetIndex(workout, exerciseIndex, setIndex) {
-  if (typeof exerciseIndex !== 'number' || typeof setIndex !== 'number') {
+  if (typeof exerciseIndex !== 'number' || typeof setIndex !== 'number' ||
+      exerciseIndex % 1 !== 0 || setIndex % 1 !== 0) {
     return false
   }
   var exercises = workout && Array.isArray(workout.exercises) ? workout.exercises : []
@@ -103,9 +104,15 @@ function recordKey(exerciseIndex, setIndex) {
   return String(exerciseIndex) + ':' + String(setIndex)
 }
 
-function getNextIndices(workout, exerciseIndex, setIndex) {
+function getNextIndices(workout, exerciseIndex, setIndex, completedRecords) {
   if (!validSetIndex(workout, exerciseIndex, setIndex)) {
     return null
+  }
+  // The phone may complete later sets first. Undo can also leave earlier gaps.
+  if (completedRecords) {
+    var completed = normalizeCompletedRecords(workout, completedRecords).completed
+    completed[recordKey(exerciseIndex, setIndex)] = true
+    return firstIncompleteIndices(workout, completed)
   }
   var exercise = workout.exercises[exerciseIndex]
   if (setIndex + 1 < exercise.sets.length) {
@@ -143,10 +150,37 @@ function normalizeCompletedRecords(workout, records) {
     if (completed[key]) {
       continue
     }
-    completed[key] = true
+    completed[key] = record
     result.push(record)
   }
   return { records: result, completed: completed }
+}
+
+function restorePosition(workout, state, completed) {
+  var next = firstIncompleteIndices(workout, completed)
+  var valid = validSetIndex(workout, state.exerciseIndex, state.setIndex)
+  var done = valid && completed[recordKey(state.exerciseIndex, state.setIndex)]
+  var resting = state.screen === 'rest' && done && typeof state.restEndAt === 'number' && state.restEndAt > 0
+  var screen = 'workout'
+  if (!next || state.screen === 'complete') {
+    screen = 'complete'
+  } else if (resting) {
+    screen = 'rest'
+  } else if (state.screen === 'rir' && valid && !done) {
+    screen = 'rir'
+  }
+  // Rebuild stale rest targets, including those saved before out-of-order sets were supported.
+  var keepCurrent = valid && (!done || screen === 'rest' || screen === 'complete')
+  var current = keepCurrent ? state : (next || { exerciseIndex: 0, setIndex: 0 })
+  var pending = screen === 'rest' ? next : current
+  return {
+    screen: screen,
+    exerciseIndex: current.exerciseIndex,
+    setIndex: current.setIndex,
+    pendingExerciseIndex: pending.exerciseIndex,
+    pendingSetIndex: pending.setIndex,
+    keepCurrent: keepCurrent
+  }
 }
 
 function createCompletionRecord(workout, state, actualRir) {
@@ -175,15 +209,17 @@ function stateSnapshot(workout, state, stateVersion) {
   return {
     stateVersion: stateVersion,
     workoutId: String(workout.id || ''),
+    planId: String(workout.planId || ''),
+    lastPhoneUpdatedAt: state.lastPhoneUpdatedAt || 0,
     revision: String(workout.revision || ''),
     screen: state.screen,
     exerciseIndex: state.exerciseIndex,
     setIndex: state.setIndex,
     pendingExerciseIndex: state.pendingExerciseIndex,
     pendingSetIndex: state.pendingSetIndex,
-    currentWeight: state.currentWeight,
-    currentReps: state.currentReps,
-    completedRecords: state.completedRecords,
+    currentWeight: state.editing ? state.editOriginalWeight : state.currentWeight,
+    currentReps: state.editing ? state.editOriginalReps : state.currentReps,
+    completedRecords: state.completedRecords.slice(0),
     restEndAt: state.restEndAt,
     restEndNotified: state.restEndNotified === true,
     restAlertRevision: state.restAlertRevision,
@@ -209,6 +245,7 @@ export default {
   getNextIndices: getNextIndices,
   firstIncompleteIndices: firstIncompleteIndices,
   normalizeCompletedRecords: normalizeCompletedRecords,
+  restorePosition: restorePosition,
   createCompletionRecord: createCompletionRecord,
   stateSnapshot: stateSnapshot
 }

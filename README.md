@@ -4,16 +4,22 @@
 
 ## 当前基线
 
-已完成真机验收的正式基线为 **0.4.5**（versionCode 18）。本分支准备 **0.4.6**（versionCode 19）候选版本，增加每动作休息时长、−30 / +30 / +60 秒控制以及 Android 息屏提醒互联；**0.4.6 尚未完成真机验收**。
+当前版本为 **0.4.7**（versionCode 20）。Xiaomi Smart Band 9 Pro 已完成真机验收的版本为 **0.4.5**（versionCode 18）。0.4.6 和 0.4.7 仍待真机验收。
 
 ```text
-versionName 0.4.6
-versionCode 19
+versionName 0.4.7
+versionCode 20
 package io.github.rogerlang.lianleme
 minPlatformVersion 1200
 ```
 
-已验收版本的签名 RPK 保留在 GitHub Release v0.4.5；新候选包与固件更新无关，真机安装需另行确认。
+0.4.7 兼容 Workout Protocol V1 和已有 v3 存档，主要修复以下问题。
+
+- 手机跳组训练后，手环优先显示未完成的组。手机回传相同的完成组时，手环保留调整值、RIR 选择页、休息计时和撤销顺序。
+- 手环按顺序写入训练记录，核对回执的计划和进度时间戳，避免旧消息覆盖新进度。存储失败时，完成页允许重试。
+- 重连后忽略过期的连接状态。休息减到零时只发送取消提醒，避免同时启动一个已经到期的计时器。
+
+0.4.6 加入每动作休息时长、倒计时调整和 Android 息屏提醒。已验收的签名包仍可从 [v0.4.5](https://github.com/RogerLang/lianleme-vela/releases/tag/v0.4.5) 下载。
 
 0.4.5 已完成 Xiaomi Smart Band 9 Pro 真机验收。当前验证覆盖训练、调整、休息、完成、震动、退出、Launcher 图标、RIR 0–5、手机 ↔ 手环双向进度同步、断连恢复、手机 App 进程被强制结束后的进度恢复、最新训练计划下发、新旧计划交接，以及息屏再亮屏后的训练页布局恢复。完成本轮联合回归后未发现新的已知功能问题。
 
@@ -38,7 +44,7 @@ minPlatformVersion 1200
 - 热身组跳过 RIR 记录
 - 独立重量 / 次数调整页
 - 组间休息倒计时
-- `−30 秒 / +30 秒 / +60 秒`（0.4.6 候选）
+- `−30 秒 / +30 秒 / +60 秒`
 - 休息页撤销上一组
 - 结束休息并进入下一组
 - 训练结束页撤销最后一组
@@ -104,7 +110,7 @@ npm run check
 npm run build
 ```
 
-`npm run check` 会生成图标、执行静态 ownership 检查，并运行 `scripts/check-modules.mjs` 的 runtime/store/transport contract tests。
+`npm run check` 会生成图标、执行静态 ownership 检查，并运行 `scripts/check-modules.mjs`，覆盖训练计算、存储、互联以及页面在断连、休息和恢复时的行为。
 
 `npm run build` 会先生成 `src/common/icon.png`，再调用 Xiaomi `aiot-toolkit` 构建 RPK。产物位于 `dist/`。
 

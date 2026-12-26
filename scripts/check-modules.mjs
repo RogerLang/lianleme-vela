@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { test } from 'node:test'
 import fs from 'node:fs'
 import path from 'node:path'
 import { runInNewContext } from 'node:vm'
@@ -163,10 +164,11 @@ const pageScript = fs.readFileSync(path.join(root, 'src/pages/index/index.ux'), 
 let now = 1000000
 let restVibrations = 0
 let tickRest
-function openPage(connection, messages) {
+function openPage(connection, messages, overrides = {}) {
   const globals = {
     runtime: { ...runtime, nowMs: () => now },
-    storage: fakeStorage,
+    storage: overrides.storage || fakeStorage,
+    app: overrides.app,
     storeFactory,
     transportFactory,
     protocol,
@@ -174,7 +176,7 @@ function openPage(connection, messages) {
     vibrator: { vibrate: ({ mode }) => { if (mode === 'long') restVibrations++ } },
     setInterval: callback => { tickRest = callback; return 1 },
     clearInterval: () => { tickRest = null },
-    setTimeout: () => 1,
+    setTimeout: overrides.timeout || (() => 1),
     clearTimeout: () => {}
   }
   connection.getReadyState = ({ success }) => success({ status: 0 })
@@ -265,4 +267,335 @@ assert.equal(page.completedRecords.length, 1)
 assert.equal(tickRest, null)
 assert.equal(JSON.parse(storageData.get(restStateKey)).restEndNotified, false)
 
-console.log('vela-modules-check: all checks passed')
+console.log('vela-modules-check: base checks passed')
+
+const planKey = 'lianleme.workout.plan.v1'
+const identity = { workoutId: restPlan.id, revision: restPlan.revision, planId: restPlan.planId }
+const phoneSet = (exerciseIndex, setIndex) => ({ exerciseIndex, setIndex, actualReps: 8, actualRir: 2 })
+function phoneProgress(updatedAt, ...completedRecords) {
+  return { ...identity, updatedAt, status: completedRecords.length ? 'active' : 'ready', completedRecords }
+}
+
+function startSession({ plan = restPlan, state, storage, app, timeout } = {}) {
+  storageData.clear()
+  storageData.set(planKey, JSON.stringify(plan))
+  if (state) storageData.set(restStateKey, JSON.stringify(state))
+  const conn = {}
+  const sent = []
+  const band = openPage(conn, sent, { storage, app, timeout })
+  conn.onopen()
+  sent.length = 0
+  return { band, conn, sent }
+}
+
+function delayedStorage() {
+  const writes = []
+  return {
+    ...fakeStorage,
+    set(options) { writes.push(options) },
+    get count() { return writes.length },
+    finish(ok = true) {
+      const write = writes.shift()
+      assert.ok(write, 'expected a storage write')
+      if (ok) fakeStorage.set(write)
+      else write.fail('', 1)
+    }
+  }
+}
+
+test('only the exact durable ACK releases local progress, even for rapid undo', () => {
+  const { band } = startSession()
+  band.finishCurrentSet(1)
+  const ts = band.progressUpdatedAt
+  for (const updatedAt of [undefined, 0, ts - 1, ts + 1]) {
+    band.applyProgressAck({ ...identity, updatedAt })
+    assert.equal(band.syncPending, true)
+  }
+  band.undoLastSet()
+  assert.ok(band.progressUpdatedAt > ts)
+  band.applyProgressAck({ ...identity, updatedAt: ts })
+  assert.equal(band.syncPending, true)
+  band.applyProgressAck({ ...identity, updatedAt: band.progressUpdatedAt })
+  assert.equal(band.syncPending, false)
+})
+
+test('phone can complete sets out of order without the band repeating them', () => {
+  const { band } = startSession()
+  band.applyIncomingProgress(phoneProgress(100, phoneSet(1, 0)))
+  band.finishCurrentSet(2)
+  assert.equal(band.pendingSetIndex, 1)
+  band.finishRest()
+  band.finishCurrentSet(3)
+  assert.equal(band.screen, 'complete')
+  assert.equal(band.completedSets, 3)
+  band.undoLastSet()
+  assert.equal(band.setIndex, 1)
+})
+
+test('undo and redo at the end of the plan still return to earlier gaps', () => {
+  const { band } = startSession()
+  band.applyIncomingProgress(phoneProgress(100, phoneSet(1, 1)))
+  band.undoLastSet()
+  band.finishCurrentSet(4)
+  assert.equal(band.screen, 'rest')
+  assert.equal(band.pendingExerciseIndex, 0)
+})
+
+test('phone retries cannot rewind a newer phone snapshot, even after restart', () => {
+  const { band } = startSession()
+  band.applyIncomingProgress(phoneProgress(102, phoneSet(0, 0), phoneSet(1, 0)))
+  band.onDestroy()
+  const restored = openPage({}, [])
+  restored.applyIncomingProgress(phoneProgress(101, phoneSet(0, 0)))
+  assert.equal(restored.completedSets, 2)
+  restored.applyIncomingProgress(phoneProgress(103, phoneSet(0, 0)))
+  assert.equal(restored.completedSets, 1)
+})
+
+test('a matching phone echo keeps local weight, edits and the RIR picker', () => {
+  const { band } = startSession()
+  band.toggleEdit()
+  band.increaseWeight()
+  band.applyIncomingProgress(phoneProgress(1))
+  assert.equal(band.editing, true)
+  band.confirmEdit()
+  band.applyIncomingProgress(phoneProgress(2))
+  assert.equal(band.currentWeight, 62.5)
+  band.completeSet()
+  band.applyIncomingProgress(phoneProgress(3))
+  assert.equal(band.screen, 'rir')
+  band.selectRir2()
+  assert.equal(band.completedRecords[0].actualWeight, 62.5)
+})
+
+test('v3 state respects planId and remains readable without the legacy field', () => {
+  const { band } = startSession()
+  band.finishCurrentSet(2)
+  const snapshot = JSON.parse(storageData.get(restStateKey))
+  assert.equal(snapshot.planId, identity.planId)
+  const different = startSession({ plan: { ...restPlan, planId: 'another' }, state: snapshot })
+  assert.equal(different.band.completedSets, 0)
+  delete snapshot.planId
+  assert.equal(startSession({ state: snapshot }).band.completedSets, 1)
+})
+
+test('invalid and duplicate stored indices cannot break restore or undo', () => {
+  for (const value of [0.5, NaN, Infinity, -1]) {
+    assert.equal(runtime.validSetIndex(restPlan, value, 0), false)
+    assert.equal(runtime.validSetIndex(restPlan, 1, value), false)
+  }
+  const { band } = startSession()
+  band.finishCurrentSet(2)
+  const state = JSON.parse(storageData.get(restStateKey))
+  state.completedRecords.push(phoneSet(0, 0), phoneSet(1, 9), null)
+  state.pendingSetIndex = 77
+  const restored = startSession({ state }).band
+  assert.equal(restored.completedSets, 1)
+  assert.equal(restored.pendingExerciseIndex, 1)
+  restored.undoLastSet()
+  assert.equal(restored.completedSets, 0)
+})
+
+test('invalid phone indices never become a valid first set', () => {
+  const { band } = startSession()
+  band.applyIncomingProgress(phoneProgress(101, null, {}, phoneSet(-1, 0), phoneSet(0, 0.4)))
+  assert.equal(band.completedSets, 0)
+})
+
+test('progress ACK uses the exact persisted snapshot during overlapping writes', () => {
+  const storage = delayedStorage()
+  const { band, sent } = startSession({ storage })
+  band.applyIncomingProgress(phoneProgress(10, phoneSet(0, 0)))
+  band.applyIncomingProgress(phoneProgress(20, phoneSet(0, 0), phoneSet(1, 0)))
+  assert.equal(sent.some(m => m.type === 'progress-ack'), false)
+  storage.finish()
+  assert.equal(sent.at(-1).payload.updatedAt, 10)
+  storage.finish()
+  assert.equal(sent.at(-1).payload.updatedAt, 20)
+})
+
+test('storage serializes snapshots, continues after failure and captures values at enqueue', () => {
+  const storage = delayedStorage()
+  const queue = storeFactory.create(storage, { stateKey: 'queued' })
+  const results = []
+  const value = { n: 1 }
+  queue.saveState(value, ok => results.push(ok))
+  value.n = 2
+  queue.saveState(value, ok => results.push(ok))
+  value.n = 3
+  assert.equal(storage.count, 1)
+  storage.finish(false)
+  storage.finish()
+  assert.deepEqual(results, [false, true])
+  assert.equal(JSON.parse(storageData.get('queued')).n, 2)
+})
+
+test('finishing twice cannot exit through a failed save; retry succeeds', () => {
+  const storage = delayedStorage()
+  let exits = 0
+  const { band } = startSession({
+    plan: workingPlan, storage,
+    app: { terminate() { exits++ } },
+    timeout(fn, delay) { if (delay === 120) fn(); return 1 }
+  })
+  band.finishCurrentSet(2)
+  storage.finish()
+  band.confirmWorkoutComplete()
+  band.confirmWorkoutComplete()
+  assert.equal(exits, 0)
+  storage.finish(false)
+  assert.equal(band.completionConfirmed, false)
+  assert.equal(exits, 0)
+  band.confirmWorkoutComplete()
+  storage.finish()
+  assert.equal(exits, 1)
+})
+
+test('plan retry waits for storage and preserves newly recorded offline work', () => {
+  const storage = delayedStorage()
+  const { band, sent } = startSession({ storage })
+  const plan = { ...restPlan, id: 'new-workout' }
+  band.applyIncomingPlan(plan, 'a')
+  band.applyIncomingPlan(plan, 'b')
+  const accepted = () => sent.filter(m => m.type === 'ack' && m.payload.status === 'accepted')
+  assert.equal(accepted().length, 0)
+  storage.finish(false)
+  band.finishCurrentSet(2)
+  band.applyIncomingPlan(plan, 'c')
+  assert.equal(band.completedSets, 1)
+  while (storage.count) storage.finish()
+  assert.equal(accepted().at(-1).payload.replyTo, 'c')
+  assert.equal(JSON.parse(storageData.get(planKey)).id, plan.id)
+  assert.equal(JSON.parse(storageData.get(restStateKey)).completedRecords.length, 1)
+})
+
+test('deferred plan waits for the exact ACK and takes over after completion', () => {
+  const { band, sent } = startSession({ plan: workingPlan })
+  band.finishCurrentSet(1)
+  const newPlan = { ...restPlan, id: 'next-workout' }
+  band.applyIncomingPlan(newPlan, 'next')
+  assert.equal(sent.find(m => m.type === 'ack').payload.status, 'deferred')
+  band.applyProgressAck({ ...identity, updatedAt: 0 })
+  assert.equal(band.screen, 'complete')
+  band.applyProgressAck({ ...identity, updatedAt: band.progressUpdatedAt })
+  assert.equal(band.screen, 'workout')
+  assert.equal(JSON.parse(storageData.get(planKey)).id, newPlan.id)
+})
+
+test('late connection probes cannot undo a more recent open or close', () => {
+  let probe
+  let ready = 0
+  const conn = { getReadyState(o) { probe = o } }
+  const t = transportFactory.create({ instance: () => conn }, protocol, { onReady() { ready++ } })
+  t.start()
+  conn.onopen()
+  probe.success({ status: 0 })
+  assert.equal(t.isReady(), true)
+  conn.onopen()
+  assert.equal(ready, 1)
+  conn.onclose()
+  probe.success({ status: 1 })
+  assert.equal(t.isReady(), false)
+})
+
+test('hiding stops progress timers and destroying stops late interconnect writes', () => {
+  const { band, conn, sent } = startSession()
+  band.finishCurrentSet(1)
+  band.onHide()
+  conn.onclose()
+  conn.onopen()
+  assert.equal(band.progressRetryTimer, null)
+  band.onShow()
+  assert.notEqual(band.progressRetryTimer, null)
+  band.onDestroy()
+  const count = sent.length
+  conn.onclose()
+  conn.onopen()
+  conn.onmessage({ data: protocol.envelope('rest-sync', {}) })
+  assert.equal(sent.length, count)
+})
+
+test('shortening to zero sends only a cancellation and phone-fired rests do not buzz twice', () => {
+  const { band, sent, conn } = startSession()
+  band.finishCurrentSet(2)
+  const rest = sent.find(m => m.type === 'rest-state' && m.payload.state === 'resting')
+  const before = restVibrations
+  band.onHide()
+  conn.onmessage({ data: protocol.envelope('rest-fired', rest.payload) })
+  now += 90000
+  band.onShow()
+  assert.equal(restVibrations, before)
+  band.increaseRest()
+  sent.length = 0
+  band.decreaseRest()
+  assert.deepEqual(sent.filter(m => m.type === 'rest-state').map(m => m.payload.state), ['canceled'])
+  assert.equal(restVibrations, before + 1)
+})
+
+test('a sorted phone echo cannot change which set the band undoes', () => {
+  const { band } = startSession()
+  band.applyIncomingProgress(phoneProgress(50, phoneSet(1, 0)))
+  band.finishCurrentSet(2)
+  band.applyProgressAck({ ...identity, updatedAt: band.progressUpdatedAt })
+  band.applyIncomingProgress(phoneProgress(51, phoneSet(0, 0), phoneSet(1, 0)))
+  band.undoLastSet()
+  assert.equal(band.exerciseIndex, 0)
+  assert.equal(band.completedRecords[0].exerciseIndex, 1)
+})
+
+test('temporary storage failure retries before the first progress send', () => {
+  const storage = delayedStorage()
+  let retry
+  const { band, sent } = startSession({
+    storage, timeout(fn) { retry = fn; return 1 }
+  })
+  band.finishCurrentSet(1)
+  storage.finish(false)
+  const publishes = () => sent.filter(m => m.type === 'progress')
+  assert.equal(publishes().length, 0)
+  assert.equal(typeof retry, 'function')
+  retry()
+  assert.equal(publishes().length, 0)
+  storage.finish()
+  assert.equal(publishes().length, 1)
+  assert.equal(publishes()[0].payload.updatedAt, band.progressUpdatedAt)
+})
+
+test('an interrupted adjustment cannot leak an unconfirmed value into storage', () => {
+  const { band } = startSession()
+  band.toggleEdit()
+  band.increaseWeight()
+  band.applyIncomingProgress(phoneProgress(2))
+  assert.equal(band.currentWeight, 62.5)
+  const state = JSON.parse(storageData.get(restStateKey))
+  assert.equal(startSession({ state }).band.currentWeight, 60)
+})
+
+test('older storage callbacks never acknowledge progress for a replacement plan', () => {
+  const storage = delayedStorage()
+  const { band, sent } = startSession({ storage })
+  band.applyIncomingProgress(phoneProgress(123))
+  band.applyIncomingPlan({ ...restPlan, id: 'new-workout' }, 'next')
+  while (storage.count) storage.finish()
+  assert.equal(sent.some(m => m.type === 'progress-ack' && m.payload.workoutId === 'new-workout'), false)
+  assert.equal(JSON.parse(storageData.get(restStateKey)).workoutId, 'new-workout')
+})
+
+test('all partial completion patterns visit each missing set exactly once', () => {
+  const sets = [phoneSet(0, 0), phoneSet(1, 0), phoneSet(1, 1)]
+  for (let mask = 0; mask < 8; mask++) {
+    const { band } = startSession()
+    const done = sets.filter((_, i) => mask & (1 << i))
+    band.applyIncomingProgress(phoneProgress(1, ...done))
+    for (const [i, record] of sets.entries()) {
+      if (mask & (1 << i)) continue
+      assert.equal(band.exerciseIndex, record.exerciseIndex)
+      assert.equal(band.setIndex, record.setIndex)
+      band.completeSet()
+      band.selectRir3()
+      if (band.screen === 'rest') band.finishRest()
+    }
+    assert.equal(band.completedSets, 3)
+    assert.equal(band.screen, 'complete')
+  }
+})
