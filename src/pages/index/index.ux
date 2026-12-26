@@ -187,7 +187,7 @@ import hapticsFactory from '../../common/workout-haptics.js'
 var PLAN_KEY = 'lianleme.workout.plan.v1'
 var STATE_KEY = 'lianleme.workout.state.v3'
 var STATE_VERSION = 3
-var APP_VERSION = '0.4.9'
+var APP_VERSION = '0.4.10'
 var PROGRESS_RETRY_MS = 2500
 var COMPLETION_RETRY_MS = 15000
 
@@ -256,6 +256,11 @@ export default {
     planSaving: false,
     planAckPending: false,
     planReplyTo: '',
+    receiptRequest: '',
+    replyTimer: null,
+    replySequence: 0,
+    replyTarget: '',
+    replyStatus: '',
     pendingPlan: null,
     pendingPlanReplyTo: '',
     doneStatusTitle: '已保存在手环',
@@ -273,7 +278,11 @@ export default {
       return
     }
     this.resumeFromLifecycle()
-    this.sendHelloAndProgress()
+    if (this.connectionReady) {
+      this.sendHelloAndProgress()
+    } else if (TRANSPORT) {
+      TRANSPORT.refresh()
+    }
   },
 
   onHide() {
@@ -289,6 +298,7 @@ export default {
       this.cancelEdit(true)
     }
     this.stopRestTimer()
+    this.stopPlanReply()
     this.stopProgressRetry()
     this.stopCompletionRetry()
     this.syncRestAlert()
@@ -493,6 +503,7 @@ export default {
       onConnectionChange: function(ready) {
         that.connectionReady = ready
         if (!ready) {
+          that.stopPlanReply()
           that.stopProgressRetry()
           that.stopCompletionRetry()
         }
@@ -542,8 +553,12 @@ export default {
     this.doneStatusDetail = '连接后自动同步'
   },
 
-  sendEnvelope(type, payload) {
-    return TRANSPORT ? TRANSPORT.send(type, payload) : false
+  sendEnvelope(type, payload, onResult) {
+    return TRANSPORT ? TRANSPORT.send(type, payload, onResult) : false
+  },
+
+  reportSendFailure(code) {
+    this.connectionLabel = code === 204 ? '回传超时' : (code === 1006 ? '回传断开' : '回传失败')
   },
 
   sendHelloAndProgress() {
@@ -652,8 +667,14 @@ export default {
       return false
     }
     var state = this.currentStateSnapshot()
-    var sent = this.sendEnvelope('progress', protocol.progressPayload(WORKOUT, state))
-    if (sent && this.syncPending) {
+    var page = this
+    var sent = this.sendEnvelope('progress', protocol.progressPayload(WORKOUT, state), function(ok, code) {
+      if (!ok && page.syncPending && page.progressUpdatedAt === state.progressUpdatedAt) {
+        page.reportSendFailure(code)
+      }
+    })
+    // A synchronous SDK failure must also leave this durable snapshot retryable.
+    if (this.syncPending) {
       this.scheduleProgressRetry()
     }
     return sent
@@ -676,6 +697,14 @@ export default {
           this.phoneAlertRevision !== alert.restRevision) {
         this.phoneAlertRevision = alert.restRevision
         this.saveState()
+      }
+      return
+    }
+    if (message.type === 'plan-receipt') {
+      var receipt = message.payload || {}
+      if (this.replyTarget && receipt.replyTo === this.replyTarget && receipt.status === this.replyStatus) {
+        this.stopPlanReply()
+        this.connectionLabel = '双向已通'
       }
       return
     }
@@ -702,6 +731,7 @@ export default {
       return
     }
     this.syncPending = false
+    this.connectionLabel = '已同步'
     this.stopProgressRetry()
     this.lastAckUpdatedAt = ackAt
     this.archiveFailed = false
@@ -820,16 +850,76 @@ export default {
     return (this.completedRecords.length > 0 || this.screen === 'rir') && this.screen !== 'complete'
   },
 
+  stopPlanReply() {
+    this.replySequence++
+    this.replyTarget = ''
+    this.replyStatus = ''
+    if (this.replyTimer !== null) {
+      clearTimeout(this.replyTimer)
+      this.replyTimer = null
+    }
+  },
+
   sendPlanAck(plan, status, replyTo, reason) {
-    this.sendEnvelope('ack', {
-      replyTo: String(replyTo || ''),
+    this.stopPlanReply()
+    var page = this
+    var sequence = this.replySequence
+    var target = String(replyTo || '')
+    var expectsReceipt = !!target && this.receiptRequest === target
+    var payload = {
+      replyTo: target,
       workoutId: String(plan && plan.id || ''),
       revision: String(plan && plan.revision || ''),
+      planId: String(plan && plan.planId || ''),
       status: status || 'accepted',
       reason: reason || '',
       currentWorkoutId: String(WORKOUT.id || ''),
       currentRevision: String(WORKOUT.revision || '')
-    })
+    }
+    if (expectsReceipt) {
+      payload.confirmAck = true
+      this.replyTarget = target
+      this.replyStatus = payload.status
+    }
+    this.connectionLabel = status === 'deferred' ? '计划暂存' : '收到计划'
+    var attempts = 0
+    function transmit() {
+      if (page.destroyed || page.replySequence !== sequence) {
+        return
+      }
+      var attempt = ++attempts
+      var failed = false
+      function schedule() {
+        if (!page.pageVisible || page.replyTimer !== null || page.replySequence !== sequence) {
+          return
+        }
+        page.replyTimer = setTimeout(function() {
+          if (page.replySequence !== sequence || page.destroyed || !page.pageVisible) {
+            return
+          }
+          page.replyTimer = null
+          if (attempts < 3) {
+            transmit()
+          } else if (!failed && expectsReceipt) {
+            page.connectionLabel = '手机未回'
+          }
+        }, 1600)
+      }
+      page.sendEnvelope('ack', payload, function(ok, code) {
+        if (page.replySequence !== sequence || attempt !== attempts || page.destroyed) {
+          return
+        }
+        if (!ok) {
+          failed = true
+          page.reportSendFailure(code)
+          if (attempts < 3) schedule()
+        } else if (!expectsReceipt) {
+          page.connectionLabel = status === 'deferred' ? '计划暂存' : '收到计划'
+        }
+      })
+      if (expectsReceipt) schedule()
+    }
+    transmit()
   },
 
   installIncomingPlan(plan, replyTo) {
@@ -887,6 +977,8 @@ export default {
       return
     }
 
+    this.stopPlanReply()
+    this.receiptRequest = payload.confirmAck === true ? String(replyTo || '') : ''
     var same = protocol.samePlan(WORKOUT, plan)
     if (same) {
       if (this.planAckPending) {

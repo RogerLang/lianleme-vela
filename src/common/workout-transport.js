@@ -3,7 +3,7 @@ function create(interconnect, protocol, handlers) {
   var conn = null
   var ready = false
   var active = false
-  var observedEvent = false
+  var generation = 0
 
   function setReady(nextReady, source) {
     if (!active) {
@@ -15,66 +15,105 @@ function create(interconnect, protocol, handlers) {
     if (changed && typeof handlers.onConnectionChange === 'function') {
       handlers.onConnectionChange(ready, source || '')
     }
-    if (changed && ready && typeof handlers.onReady === 'function') {
+    if (changed && ready && source !== 'message' && typeof handlers.onReady === 'function') {
       handlers.onReady(source || '')
     }
   }
 
   function start() {
     active = true
-    observedEvent = false
     conn = interconnect.instance()
     conn.onmessage = function(data) {
-      if (active && typeof handlers.onMessage === 'function') {
-        handlers.onMessage(data && data.data)
+      if (!active) {
+        return
+      }
+      var raw = data && data.data
+      // An actual workout frame can beat onopen or follow a stale close.
+      // Restore the reply path first, without starting another hello/plan loop.
+      if (raw && protocol.decode && protocol.decode(raw)) {
+        generation++
+        setReady(true, 'message')
+      }
+      if (typeof handlers.onMessage === 'function') {
+        handlers.onMessage(raw)
       }
     }
     conn.onopen = function() {
-      observedEvent = true
+      generation++
       setReady(true, 'open')
     }
     conn.onclose = function() {
-      observedEvent = true
+      generation++
       setReady(false, 'close')
     }
     conn.onerror = function(data) {
-      observedEvent = true
+      generation++
       setReady(false, 'error')
       console.log('Vela interconnect error: ' + (data && data.code))
     }
 
-    conn.getReadyState({
-      success: function(data) {
-        if (!observedEvent) {
-          setReady(!!data && data.status === 1, 'ready-state')
+    refresh()
+  }
+
+  function refresh() {
+    if (!active || !conn || ready) {
+      return
+    }
+    var request = ++generation
+    try {
+      conn.getReadyState({
+        success: function(data) {
+          if (request === generation) {
+            setReady(!!data && data.status === 1, 'ready-state')
+          }
+        },
+        fail: function(data, code) {
+          if (active && request === generation) {
+            console.log('Vela interconnect state failed: ' + code)
+          }
         }
-      },
-      fail: function(data, code) {
-        if (!observedEvent) {
-          setReady(false, 'ready-state-fail')
-          console.log('Vela interconnect state failed: ' + code)
-        }
-      }
-    })
+      })
+    } catch (error) {
+      console.log('Vela interconnect state unavailable')
+    }
   }
 
   function stop() {
     active = false
+    generation++
     ready = false
     conn = null
   }
 
-  function send(type, payload) {
-    if (!ready || !conn) {
+  function send(type, payload, onResult) {
+    if (!active || !ready || !conn) {
+      if (active && onResult) {
+        onResult(false, 1006)
+      }
       return false
     }
-    conn.send({
-      data: protocol.envelope(type, payload),
-      fail: function(data, code) {
-        console.log('Vela interconnect send failed: ' + code)
+    var completed = false
+    var failed = false
+    function finish(ok, code) {
+      if (!active || completed) {
+        return
       }
-    })
-    return true
+      completed = true
+      failed = !ok
+      if (onResult) {
+        onResult(ok, code)
+      }
+    }
+    try {
+      conn.send({
+        data: protocol.envelope(type, payload),
+        success: function() { finish(true, 0) },
+        fail: function(data, code) { finish(false, Number(code) || 1000) }
+      })
+    } catch (error) {
+      finish(false, 1000)
+    }
+    return !failed
   }
 
   function isReady() {
@@ -84,6 +123,7 @@ function create(interconnect, protocol, handlers) {
   return {
     start: start,
     stop: stop,
+    refresh: refresh,
     send: send,
     isReady: isReady
   }
