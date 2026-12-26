@@ -4,14 +4,16 @@
 
 ## 当前基线
 
-当前版本为 **0.4.11**（versionCode 24）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.11 仍需真机验收。
+当前版本为 **0.4.12**（versionCode 25）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.12 仍需真机验收。
 
 ```text
-versionName 0.4.11
-versionCode 24
+versionName 0.4.12
+versionCode 25
 package io.github.rogerlang.lianleme
 minPlatformVersion 1200
 ```
+
+0.4.12 修复手环等待回执时无法接收手机勾选的问题。配合 Android 0.9.7，手机可以继续勾选其他组，也可以撤销等待期间从手机新增的勾选。手环保留尚未确认的本地组记录、RIR 和撤销操作。动作页和休息页会显示“等待回执”“收到进度”或“已同步”。实际回传仍需在真机上确认。
 
 0.4.11 修复手环已完成部分组时，手机切换计划后手环一直显示“计划暂存”的问题。使用 Android 0.9.6 在计划页选择另一份计划并点“推送计划”或“去训练”，开启自动覆盖或确认切换后，手环会放弃旧训练的未完成记录并打开新计划。普通同步和重复下发同一份训练仍保留进度。已结束的训练继续按原流程确认和保存。
 

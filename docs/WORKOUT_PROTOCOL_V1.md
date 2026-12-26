@@ -143,7 +143,7 @@ For wearable -> phone progress, Android writes the current draft to IndexedDB be
 
 For phone -> wearable progress, the Vela app writes its resulting state through `system.storage` before sending `progress-ack`. The Android sender keeps the snapshot pending until that ACK arrives and retries the same snapshot after an ACK timeout.
 
-The wearable keeps `syncPending` for outstanding progress in the current workout. While it is set, incoming phone progress cannot replace the local snapshot. The wearable republishes that snapshot until it receives an exact ACK or stores a confirmed finish separately for handoff.
+The wearable keeps `syncPending` while its current workout has unacknowledged changes. During an unfinished workout, it merges independent checks from newer phone snapshots and lets the phone withdraw checks added by the phone during this wait. It preserves local sets, RIR values and pending undos across restarts. The band saves and republishes the merged snapshot until an exact ACK arrives or a confirmed finish is stored separately for handoff.
 
 If a different plan arrives before the user confirms a finish, the completion screen keeps the undo action. Confirming the finish saves the complete V1 payload, including exercise metadata, records and its original timestamp, under `lianleme.workout.completions.v1` before the new plan can replace the old one. A read or write failure keeps the original workout in place. The wearable acknowledges the new plan only after both the plan and its initial state are saved.
 
@@ -193,11 +193,11 @@ V1 uses `workoutId + revision + planId` as the full workout identity. `updatedAt
 - Imported history is deduplicated by `plannedWorkoutId + plannedRevision`.
 - Local wearable progress is marked pending until acknowledged and is retained across local storage restore and reconnection.
 - Pending wearable progress is retried while the interconnect remains open.
-- Incoming phone progress is applied only when no wearable progress is waiting for acknowledgement.
+- While the band awaits an ACK, new phone checks may advance the next set without cancelling an active rest timer. A conflicting edit keeps the band's pending local value.
 - The Band clears pending progress only when the ACK matches the full workout identity and the exact positive timestamp of its saved snapshot.
 - The Band tracks the last applied phone timestamp separately from its own progress clock. Replayed or older phone snapshots cannot rewind the session. A newer phone undo may still reduce the set count.
 - A phone echo with the same completed sets preserves the current rest, local adjustments, RIR picker and undo order. The next set is the first unfinished set in plan order.
-- Phone-origin progress is retained as pending on Android until the wearable returns a matching `progress-ack`; timeout causes retry of the same payload and timestamp.
+- Android retries the same payload and timestamp after a timeout. A newer edit can supersede the pending snapshot. A `progress-ack` must match the workout identity and exact positive timestamp. Matching progress from the band can also confirm the phone state.
 - A new plan never discards pending work. Active workouts remain protected. A pending plan can take over after a matching ACK ends the wait or a confirmed finish has been durably retained for separate delivery.
 - Replayed native messages are idempotent: Android deduplicates envelope IDs in memory and the progress/history layers also deduplicate by progress timestamp and workout identity.
 

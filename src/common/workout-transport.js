@@ -108,7 +108,7 @@ function create(interconnect, protocol, handlers) {
       conn.send({
         data: protocol.envelope(type, payload),
         success: function() { finish(true, 0) },
-        fail: function(data, code) { finish(false, Number(code) || 1000) }
+        fail: function(data, code) { finish(false, Number(code) || Number(data && data.code) || 1000) }
       })
     } catch (error) {
       finish(false, 1000)

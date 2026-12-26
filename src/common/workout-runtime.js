@@ -156,6 +156,30 @@ function normalizeCompletedRecords(workout, records) {
   return { records: result, completed: completed }
 }
 
+// Preserve local sets (including RIR and undo order) until a durable receipt.
+// Only a checkbox added by a pending phone snapshot may be withdrawn by it.
+function mergePendingRecords(workout, local, undone, phoneKeys, incoming) {
+  var phone = normalizeCompletedRecords(workout, incoming)
+  var retained = local.filter(function(record) {
+    var key = recordKey(record.exerciseIndex, record.setIndex)
+    return phoneKeys.indexOf(key) === -1 || !!phone.completed[key]
+  })
+  var merged = normalizeCompletedRecords(workout, retained)
+  merged.removed = retained.length !== local.length
+  merged.phoneKeys = phoneKeys.filter(function(key) { return !!phone.completed[key] })
+  for (var i = 0; i < phone.records.length; i++) {
+    var record = phone.records[i]
+    var key = recordKey(record.exerciseIndex, record.setIndex)
+    if (merged.completed[key] || undone.indexOf(key) !== -1) {
+      continue
+    }
+    merged.records.push(record)
+    merged.completed[key] = record
+    merged.phoneKeys.push(key)
+  }
+  return merged
+}
+
 function restorePosition(workout, state, completed) {
   var next = firstIncompleteIndices(workout, completed)
   var valid = validSetIndex(workout, state.exerciseIndex, state.setIndex)
@@ -229,6 +253,8 @@ function stateSnapshot(workout, state, stateVersion) {
     updatedAt: state.progressUpdatedAt || nowMs(),
     progressUpdatedAt: state.progressUpdatedAt || nowMs(),
     syncPending: state.syncPending,
+    pendingUndoKeys: (state.pendingUndoKeys || []).slice(0),
+    pendingPhoneKeys: (state.pendingPhoneKeys || []).slice(0),
     lastAckUpdatedAt: state.lastAckUpdatedAt
   }
 }
@@ -245,6 +271,7 @@ export default {
   getNextIndices: getNextIndices,
   firstIncompleteIndices: firstIncompleteIndices,
   normalizeCompletedRecords: normalizeCompletedRecords,
+  mergePendingRecords: mergePendingRecords,
   restorePosition: restorePosition,
   createCompletionRecord: createCompletionRecord,
   stateSnapshot: stateSnapshot
