@@ -172,17 +172,19 @@
 <script>
 import storage from '@system.storage'
 import vibrator from '@system.vibrator'
+import device from '@system.device'
 import interconnect from '@system.interconnect'
 import app from '@system.app'
 import protocol from '../../common/workout-protocol.js'
 import runtime from '../../common/workout-runtime.js'
 import storeFactory from '../../common/workout-store.js'
 import transportFactory from '../../common/workout-transport.js'
+import hapticsFactory from '../../common/workout-haptics.js'
 
 var PLAN_KEY = 'lianleme.workout.plan.v1'
 var STATE_KEY = 'lianleme.workout.state.v3'
 var STATE_VERSION = 3
-var APP_VERSION = '0.4.7'
+var APP_VERSION = '0.4.8'
 var PROGRESS_RETRY_MS = 2500
 
 var WORKOUT = runtime.demoWorkout()
@@ -191,6 +193,7 @@ var STORE = storeFactory.create(storage, {
   stateKey: STATE_KEY
 })
 var TRANSPORT = null
+var HAPTICS = null
 
 export default {
   private: {
@@ -253,6 +256,7 @@ export default {
   },
 
   onInit() {
+    HAPTICS = hapticsFactory.create(device, vibrator)
     this.restorePlan()
   },
 
@@ -284,6 +288,9 @@ export default {
   },
 
   onDestroy() {
+    if (HAPTICS) {
+      HAPTICS.stop()
+    }
     this.suspendPage()
     this.destroyed = true
     this.connectionReady = false
@@ -416,7 +423,7 @@ export default {
         if (that.planAckPending) {
           that.planAckPending = false
           that.sendPlanAck(plan, 'accepted', that.planReplyTo, '')
-          vibrator.vibrate({ mode: 'short' })
+          HAPTICS.pulse('short')
         }
       }
       if (that.screen === 'complete') {
@@ -737,7 +744,7 @@ export default {
     this.refreshDoneStatus()
     if (this.completedRecords.length !== previousCompleted || this.screen !== previousScreen) {
       this.syncRestAlert()
-      vibrator.vibrate({ mode: 'short' })
+      HAPTICS.pulse('short')
     }
     this.savePhoneProgress(progress)
   },
@@ -894,7 +901,7 @@ export default {
     this.editOriginalWeight = this.currentWeight
     this.editOriginalReps = this.currentReps
     this.editing = true
-    vibrator.vibrate({ mode: 'short' })
+    HAPTICS.pulse('short')
   },
 
   cancelEdit(silent) {
@@ -911,7 +918,7 @@ export default {
       return
     }
     this.saveState()
-    vibrator.vibrate({ mode: 'short' })
+    HAPTICS.pulse('short')
   },
 
   confirmEdit() {
@@ -922,7 +929,7 @@ export default {
     this.editOriginalWeight = null
     this.editOriginalReps = 0
     this.saveState()
-    vibrator.vibrate({ mode: 'short' })
+    HAPTICS.pulse('short')
   },
 
   decreaseWeight() {
@@ -931,7 +938,7 @@ export default {
     }
     this.currentWeight = this.currentWeight - 2.5
     this.updatePrescription()
-    vibrator.vibrate({ mode: 'short' })
+    HAPTICS.pulse('short')
   },
 
   increaseWeight() {
@@ -940,7 +947,7 @@ export default {
     }
     this.currentWeight = this.currentWeight + 2.5
     this.updatePrescription()
-    vibrator.vibrate({ mode: 'short' })
+    HAPTICS.pulse('short')
   },
 
   decreaseReps() {
@@ -949,13 +956,13 @@ export default {
     }
     this.currentReps = this.currentReps - 1
     this.updatePrescription()
-    vibrator.vibrate({ mode: 'short' })
+    HAPTICS.pulse('short')
   },
 
   increaseReps() {
     this.currentReps = this.currentReps + 1
     this.updatePrescription()
-    vibrator.vibrate({ mode: 'short' })
+    HAPTICS.pulse('short')
   },
 
   completeSet() {
@@ -972,7 +979,7 @@ export default {
       this.screen = 'rir'
       this.syncRestAlert()
       this.saveState()
-      vibrator.vibrate({ mode: 'short' })
+      HAPTICS.pulse('short')
       return
     }
 
@@ -1023,12 +1030,12 @@ export default {
     this.canUndo = true
     this.setProgress = this.completedSets + ' / ' + this.totalSets
     this.markProgressDirty()
-    vibrator.vibrate({ mode: 'short' })
 
     if (!next) {
       this.finishWorkout()
       return
     }
+    HAPTICS.pulse('short')
 
     this.pendingExerciseIndex = next.exerciseIndex
     this.pendingSetIndex = next.setIndex
@@ -1079,7 +1086,7 @@ export default {
     this.saveState(function() {
       if (that.screen === 'rest' && that.restEndAt === endAt && that.restEndNotified &&
           that.phoneAlertRevision !== that.restAlertRevision) {
-        vibrator.vibrate({ mode: 'long' })
+        HAPTICS.pulse('long')
       }
     })
   },
@@ -1184,7 +1191,7 @@ export default {
     this.markProgressDirty()
     this.syncRestAlert()
     this.refreshDoneStatus()
-    vibrator.vibrate({ mode: 'short' })
+    HAPTICS.pulse('short')
     var that = this
     this.saveState(function(saved) {
       if (saved) {
@@ -1206,7 +1213,7 @@ export default {
         that.publishProgress()
       }
     })
-    vibrator.vibrate({ mode: 'long' })
+    HAPTICS.pulse('long')
   },
 
   terminateAfterSave() {
@@ -1246,7 +1253,7 @@ export default {
       if (!that.completionSynced) {
         that.publishProgress()
       }
-      vibrator.vibrate({ mode: 'short' })
+      HAPTICS.pulse('short')
       that.terminateAfterSave()
     })
   }

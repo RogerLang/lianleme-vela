@@ -16,6 +16,7 @@ const runtime = await importSource('src/common/workout-runtime.js')
 const protocol = await importSource('src/common/workout-protocol.js')
 const storeFactory = await importSource('src/common/workout-store.js')
 const transportFactory = await importSource('src/common/workout-transport.js')
+const hapticsFactory = await importSource('src/common/workout-haptics.js')
 
 const demo = runtime.demoWorkout()
 assert.equal(runtime.countSets(demo), 8)
@@ -162,6 +163,7 @@ const pageScript = fs.readFileSync(path.join(root, 'src/pages/index/index.ux'), 
   .replace(/^import .*$/gm, '')
   .replace('export default', 'page =')
 let now = 1000000
+const bandProfile = { model: 'M2401B1', screenWidth: 336, screenHeight: 480 }
 let restVibrations = 0
 let tickRest
 function openPage(connection, messages, overrides = {}) {
@@ -171,9 +173,11 @@ function openPage(connection, messages, overrides = {}) {
     app: overrides.app,
     storeFactory,
     transportFactory,
+    hapticsFactory,
     protocol,
     interconnect: { instance: () => connection },
-    vibrator: { vibrate: ({ mode }) => { if (mode === 'long') restVibrations++ } },
+    device: overrides.device || { getInfo: ({ success }) => success(bandProfile) },
+    vibrator: overrides.vibrator || { vibrate: ({ mode }) => { if (mode === 'long') restVibrations++ } },
     setInterval: callback => { tickRest = callback; return 1 },
     clearInterval: () => { tickRest = null },
     setTimeout: overrides.timeout || (() => 1),
@@ -276,13 +280,13 @@ function phoneProgress(updatedAt, ...completedRecords) {
   return { ...identity, updatedAt, status: completedRecords.length ? 'active' : 'ready', completedRecords }
 }
 
-function startSession({ plan = restPlan, state, storage, app, timeout } = {}) {
+function startSession({ plan = restPlan, state, storage, app, timeout, device, vibrator } = {}) {
   storageData.clear()
   storageData.set(planKey, JSON.stringify(plan))
   if (state) storageData.set(restStateKey, JSON.stringify(state))
   const conn = {}
   const sent = []
-  const band = openPage(conn, sent, { storage, app, timeout })
+  const band = openPage(conn, sent, { storage, app, timeout, device, vibrator })
   conn.onopen()
   sent.length = 0
   return { band, conn, sent }
@@ -598,4 +602,111 @@ test('all partial completion patterns visit each missing set exactly once', () =
     assert.equal(band.completedSets, 3)
     assert.equal(band.screen, 'complete')
   }
+})
+
+test('both SDK emulator profiles skip all native calls, including the 336x480 band', () => {
+  for (const [screenWidth, screenHeight] of [[336, 480], [466, 466]]) {
+    const calls = []
+    const device = { getInfo({ success }) {
+      success({ model: 'Emulator-Vela', product: 'Emulator-Vela', screenWidth, screenHeight })
+    } }
+    const { band } = startSession({ device, vibrator: { vibrate: o => calls.push(o.mode) } })
+    band.toggleEdit()
+    band.increaseWeight()
+    band.confirmEdit()
+    band.completeSet()
+    band.selectRir3()
+    assert.equal(band.screen, 'rest')
+    now += 90000
+    tickRest()
+    assert.equal(band.restEndNotified, true)
+    band.undoLastSet()
+    assert.equal(band.currentWeight, 62.5)
+    for (let i = 0; i < 3; i++) {
+      band.completeSet()
+      band.selectRir2()
+      if (band.screen === 'rest') band.finishRest()
+    }
+    assert.equal(band.screen, 'complete')
+    band.confirmWorkoutComplete()
+    assert.equal(band.completionConfirmed, true)
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('the final working set emits one long completion pulse without an overlapping short pulse', () => {
+  const calls = []
+  const { band } = startSession({ plan: workingPlan, vibrator: { vibrate: o => calls.push(o.mode) } })
+  band.completeSet()
+  band.selectRir2()
+  assert.equal(band.screen, 'complete')
+  assert.deepEqual(calls, ['short', 'long'])
+})
+
+test('confirmed Band 9 Pro profiles preserve both short and long pulses', () => {
+  for (const identity of [{ model: 'M2401B1' }, { product: 'miwear.watch.n67cn' }, { model: 'Xiaomi Smart Band 9 Pro' }]) {
+    const calls = []
+    const haptics = hapticsFactory.create({
+      getInfo: ({ success }) => success({ screenWidth: 336, screenHeight: 480, ...identity })
+    }, { vibrate: ({ mode }) => calls.push(mode) })
+    haptics.pulse('short')
+    haptics.pulse('long')
+    haptics.pulse('unknown')
+    haptics.stop()
+    haptics.pulse('short')
+    assert.deepEqual(calls, ['short', 'long'])
+  }
+})
+
+test('unknown, mismatched and unavailable device information stays silent', () => {
+  const profiles = [
+    null, {}, { screenWidth: 336, screenHeight: 480, deviceType: 'band' },
+    { ...bandProfile, screenWidth: 212 },
+    { ...bandProfile, product: 'Emulator-Vela' },
+    { ...bandProfile, model: 'unknown' }
+  ]
+  let calls = 0
+  const devices = [
+    null, {}, { getInfo() { throw new Error('unsupported') } },
+    { getInfo({ fail, success }) { fail(); success(bandProfile) } },
+    ...profiles.map(profile => ({ getInfo: ({ success }) => success(profile) }))
+  ]
+  for (const device of devices) {
+    const haptics = hapticsFactory.create(device, { vibrate() { calls++ } })
+    haptics.pulse('short')
+    haptics.pulse('long')
+  }
+  assert.equal(calls, 0)
+})
+
+test('profile lookup cannot delay the page, replay feedback or reactivate a closed page', () => {
+  const calls = []
+  let respond
+  const device = { getInfo({ success }) { respond = success } }
+  const vibrator = { vibrate: o => calls.push(o.mode) }
+  const { band } = startSession({ device, vibrator })
+  band.toggleEdit()
+  assert.equal(band.editing, true)
+  respond(bandProfile)
+  assert.deepEqual(calls, [])
+  band.confirmEdit()
+  assert.deepEqual(calls, ['short'])
+  const haptics = hapticsFactory.create(device, vibrator)
+  haptics.stop()
+  respond(bandProfile)
+  haptics.pulse('long')
+  assert.deepEqual(calls, ['short'])
+})
+
+test('a missing or throwing vibration API does not interrupt training or retry a failed call', () => {
+  let attempts = 0
+  for (const vibrator of [{}, { vibrate() { attempts++; throw new Error('unsupported') } }]) {
+    const { band } = startSession({ plan: workingPlan, vibrator })
+    band.completeSet()
+    band.selectRir1()
+    assert.equal(band.screen, 'complete')
+    assert.equal(band.completedSets, 1)
+    assert.equal(JSON.parse(storageData.get(restStateKey)).screen, 'complete')
+  }
+  assert.equal(attempts, 1)
 })

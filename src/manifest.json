@@ -1,14 +1,17 @@
 {
   "package": "io.github.rogerlang.lianleme",
   "name": "练了么",
-  "versionName": "0.4.7",
-  "versionCode": 20,
+  "versionName": "0.4.8",
+  "versionCode": 21,
   "minPlatformVersion": 1200,
   "icon": "/common/icon.png",
   "deviceTypeList": [
     "watch"
   ],
   "features": [
+    {
+      "name": "system.device"
+    },
     {
       "name": "system.vibrator"
     },
