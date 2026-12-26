@@ -18,6 +18,7 @@ const protocolPath = "src/common/workout-protocol.js";
 const runtimePath = "src/common/workout-runtime.js";
 const storePath = "src/common/workout-store.js";
 const transportPath = "src/common/workout-transport.js";
+const hapticsPath = "src/common/workout-haptics.js";
 const stylePath = "src/common/workout.css";
 const moduleCheckPath = "scripts/check-modules.mjs";
 const specPath = "docs/WORKOUT_PROTOCOL_V1.md";
@@ -32,6 +33,7 @@ for (const required of [
   runtimePath,
   storePath,
   transportPath,
+  hapticsPath,
   stylePath,
   moduleCheckPath,
   specPath
@@ -48,6 +50,7 @@ const protocol = exists(protocolPath) ? read(protocolPath) : "";
 const runtime = exists(runtimePath) ? read(runtimePath) : "";
 const store = exists(storePath) ? read(storePath) : "";
 const transport = exists(transportPath) ? read(transportPath) : "";
+const haptics = exists(hapticsPath) ? read(hapticsPath) : "";
 const style = exists(stylePath) ? read(stylePath) : "";
 const moduleCheck = exists(moduleCheckPath) ? read(moduleCheckPath) : "";
 const spec = exists(specPath) ? read(specPath) : "";
@@ -63,7 +66,7 @@ if (manifest.icon !== "/common/icon.png") fail("Vela manifest icon must remain /
 if (!Array.isArray(manifest.deviceTypeList) || !manifest.deviceTypeList.includes("watch")) fail("Vela deviceTypeList must include watch");
 if (manifest.config?.designWidth !== 336) fail("Vela designWidth must remain 336 for Xiaomi Smart Band 9 Pro");
 if (Number(manifest.minPlatformVersion || 0) < 1200) fail("system.interconnect baseline requires minPlatformVersion 1200 in the Xiaomi demo baseline");
-for (const featureName of ["system.vibrator", "system.storage", "system.interconnect", "system.app"]) {
+for (const featureName of ["system.device", "system.vibrator", "system.storage", "system.interconnect", "system.app"]) {
   if (!Array.isArray(manifest.features) || !manifest.features.some(feature => feature?.name === featureName)) {
     fail(`Vela manifest must declare ${featureName}`);
   }
@@ -86,11 +89,12 @@ for (const marker of [
   "workout-store.js",
   "workout-transport.js",
   "storeFactory.create",
-  "transportFactory.create"
+  "transportFactory.create",
+  "hapticsFactory.create"
 ]) {
   if (!page.includes(marker)) fail(`wearable page module ownership marker missing: ${marker}`);
 }
-for (const forbidden of ["storage.get(", "storage.set(", "interconnect.instance(", "conn.onmessage", "conn.onopen", "conn.onclose", "conn.onerror"]) {
+for (const forbidden of ["vibrator.vibrate(", "vibrator.start(", "device.getInfo(", "storage.get(", "storage.set(", "interconnect.instance(", "conn.onmessage", "conn.onopen", "conn.onclose", "conn.onerror"]) {
   if (page.includes(forbidden)) fail(`wearable page must not directly own adapter behavior: ${forbidden}`);
 }
 for (const marker of ["demoWorkout", "countSets", "validSetIndex", "normalizeCompletedRecords", "createCompletionRecord", "stateSnapshot"]) {
@@ -152,7 +156,7 @@ for (const marker of ["progress` — either direction", "progress-ack", "syncPen
   if (!spec.includes(marker)) fail(`Workout Protocol V1 documentation marker missing: ${marker}`);
 }
 
-for (const publicText of [page, protocol, runtime, store, transport, spec]) {
+for (const publicText of [page, protocol, runtime, store, transport, haptics, spec]) {
   if (publicText.includes("github_pat_") || publicText.includes("Authorization:") || publicText.includes("fitness-data-private")) {
     fail("Vela public source contains private credential or repository markers");
   }

@@ -9,10 +9,11 @@ index.ux
   ├─ workout-runtime.js     pure workout calculations / snapshots
   ├─ workout-store.js       system.storage adapter ownership
   ├─ workout-transport.js   system.interconnect transport ownership
+  ├─ workout-haptics.js     device recognition and vibration requests
   └─ workout-protocol.js    Workout Protocol V1 encode/decode/normalization
 ```
 
-`src/pages/index/index.ux` owns reactive UI state, Vela page lifecycle, rest timers, vibration calls and orchestration between the modules. It must not call `storage.get`, `storage.set` or `interconnect.instance` directly.
+`src/pages/index/index.ux` owns reactive UI state, Vela page lifecycle, rest timers, feedback scheduling and orchestration between the modules. It must not call `storage.get`, `storage.set` or `interconnect.instance` directly.
 
 ## Module ownership
 
@@ -38,6 +39,12 @@ Owns all direct `system.storage` reads and writes for:
 - `lianleme.workout.state.v3`
 
 The page provides the current plan/state and receives parsed values or save completion callbacks. Storage schema version remains v3 across the 0.4.5 refactor.
+
+### `workout-haptics.js`
+
+The Vela 4.0 Band Pro emulator can abort in native code when asked to vibrate. An exception handler cannot contain that failure. The page starts one asynchronous device lookup on initialization. Feedback is silent until a known Band 9 Pro model or product and the 336 × 480 display are confirmed. Both tested emulator profiles report `Emulator-Vela`. A matching screen size alone never enables vibration.
+
+A failed lookup, a missing API, a synchronous vibration failure or page destruction disables further pulses for that instance. The app never queues a late buzz or probes support by vibrating. Training and rest timers run independently. The last set requests only the completion pulse.
 
 ### `workout-transport.js`
 
@@ -89,6 +96,6 @@ The 2026-09-10 regression validated the refactored runtime/store/transport owner
 
 1. icon generation
 2. repository/static ownership checks in `scripts/check.mjs`
-3. executable runtime/store/transport contract checks in `scripts/check-modules.mjs`
+3. executable runtime/store/transport/haptics contract checks in `scripts/check-modules.mjs`
 
 Pull requests then run a real macOS Vela debug RPK build. Main-branch success triggers the signed RPK pipeline, followed by permanent GitHub Release creation for a new version.

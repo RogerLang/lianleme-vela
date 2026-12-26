@@ -4,14 +4,16 @@
 
 ## 当前基线
 
-当前版本为 **0.4.7**（versionCode 20）。Xiaomi Smart Band 9 Pro 已完成真机验收的版本为 **0.4.5**（versionCode 18）。0.4.6 和 0.4.7 仍待真机验收。
+当前版本为 **0.4.8**（versionCode 21）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.8 仍需真机验收。
 
 ```text
-versionName 0.4.7
-versionCode 20
+versionName 0.4.8
+versionCode 21
 package io.github.rogerlang.lianleme
 minPlatformVersion 1200
 ```
+
+0.4.8 修复手环模拟器点击“调整本组”和“完成本组”时触发系统重启的问题。启动后通过 [设备信息接口](https://iot.mi.com/vela/quickapp/zh/features/basic/device.html) 在本地识别目标机型。只有型号或产品代号匹配小米手环 9 Pro 且分辨率为 336 × 480 时，才会请求[短震或长震](https://iot.mi.com/vela/quickapp/zh/features/system/vibrator.html)。模拟器、信息缺失及未识别设备跳过震动，训练、计时和保存仍可继续。最后一组只请求一次训练完成长震。
 
 0.4.7 兼容 Workout Protocol V1 和已有 v3 存档，主要修复以下问题。
 
@@ -53,7 +55,7 @@ minPlatformVersion 1200
 - 本地状态恢复，包括 RIR 选择页恢复
 - 演示训练完成确认后，下次启动自动回到第 1 组
 - 绝对时间休息校时
-- 完成组、休息结束与训练完成震动反馈
+- 已识别的目标手环支持完成组、休息结束与训练完成震动反馈
 - Xiaomi `system.interconnect` 双向通道
 - 从 Android 接收并持久化 Planned Workout
 - 新计划与旧训练冲突时暂存最新 plan，并在旧进度确认后自动交接
@@ -95,10 +97,11 @@ src/pages/index/index.ux
   ├─ workout-runtime.js     纯训练计算与 state snapshot
   ├─ workout-store.js       system.storage owner
   ├─ workout-transport.js   system.interconnect transport owner
+  ├─ workout-haptics.js     设备识别与震动保护
   └─ workout-protocol.js    Workout Protocol V1 owner
 ```
 
-`index.ux` 保留页面生命周期、响应式 UI 状态、休息计时、震动与训练流程编排。CI 会阻止 `storage.get / storage.set / interconnect.instance` 重新进入页面控制器，并执行 runtime/store/transport 的可执行模块测试。
+`index.ux` 负责页面生命周期、界面状态、休息计时和训练流程。CI 会检查页面是否绕过模块直接读写存储、创建互联实例或调用震动接口，并执行模块与页面回归测试。
 
 ## 本地开发
 
