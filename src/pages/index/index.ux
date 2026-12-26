@@ -187,7 +187,7 @@ import hapticsFactory from '../../common/workout-haptics.js'
 var PLAN_KEY = 'lianleme.workout.plan.v1'
 var STATE_KEY = 'lianleme.workout.state.v3'
 var STATE_VERSION = 3
-var APP_VERSION = '0.4.12'
+var APP_VERSION = '0.4.13'
 var PROGRESS_RETRY_MS = 2500
 var COMPLETION_RETRY_MS = 15000
 
@@ -230,9 +230,6 @@ export default {
     restRemaining: 0,
     restEndAt: 0,
     restEndNotified: false,
-    restAlertRevision: 0,
-    restAlertSentAt: 0,
-    phoneAlertRevision: 0,
     nextExerciseName: '',
     nextSetLabel: '',
     nextPrescription: '',
@@ -258,11 +255,8 @@ export default {
     planSaving: false,
     planAckPending: false,
     planReplyTo: '',
-    receiptRequest: '',
     replyTimer: null,
     replySequence: 0,
-    replyTarget: '',
-    replyStatus: '',
     pendingPlan: null,
     pendingPlanReplyTo: '',
     doneStatusTitle: '已保存在手环',
@@ -303,7 +297,6 @@ export default {
     this.stopPlanReply()
     this.stopProgressRetry()
     this.stopCompletionRetry()
-    this.syncRestAlert()
     this.saveState()
   },
 
@@ -376,9 +369,6 @@ export default {
     this.canUndo = this.completedSets > 0
     this.restEndAt = this.screen === 'rest' ? state.restEndAt : 0
     this.restEndNotified = state.restEndNotified === true
-    this.restAlertRevision = Number(state.restAlertRevision) ||
-      (this.restEndAt > 0 ? runtime.nowMs() : 0)
-    this.phoneAlertRevision = Number(state.phoneAlertRevision) || 0
     this.editing = false
     this.editOriginalWeight = null
     this.editOriginalReps = 0
@@ -475,8 +465,6 @@ export default {
 
   resetWorkoutState() {
     this.clearRest()
-    this.restAlertRevision = 0
-    this.phoneAlertRevision = 0
     this.stopProgressRetry()
     this.screen = 'workout'
     this.editing = false
@@ -584,7 +572,6 @@ export default {
       revision: String(WORKOUT.revision || '')
     })
     this.publishProgress()
-    this.syncRestAlert()
     this.retryCompletion()
   },
 
@@ -609,35 +596,6 @@ export default {
     this.completionRetryTimer = setTimeout(function() {
       that.retryCompletion()
     }, COMPLETION_RETRY_MS)
-  },
-
-  advanceRestAlert() {
-    this.restAlertRevision = Math.max(runtime.nowMs(), this.restAlertRevision + 1)
-    this.phoneAlertRevision = 0
-  },
-
-  syncRestAlert(requestId, canceled) {
-    if (!WORKOUT.id || !WORKOUT.revision || !this.connectionReady) {
-      return
-    }
-    var now = runtime.nowMs()
-    this.restAlertSentAt = Math.max(now, this.restAlertSentAt + 1)
-    var active = !canceled && this.screen === 'rest' && !this.restEndNotified
-    this.sendEnvelope('rest-state', {
-      workoutId: String(WORKOUT.id),
-      revision: String(WORKOUT.revision),
-      planId: String(WORKOUT.planId || ''),
-      exerciseIndex: this.exerciseIndex,
-      exerciseId: WORKOUT.exercises[this.exerciseIndex].exerciseId,
-      setIndex: this.setIndex,
-      deadlineAt: this.restEndAt,
-      restRevision: this.restAlertRevision,
-      sentAt: this.restAlertSentAt,
-      state: active ? 'resting' : (canceled ? 'canceled' : 'idle'),
-      trainingActive: this.hasActiveLocalSession(),
-      visible: this.pageVisible,
-      requestId: requestId || ''
-    })
   },
 
   stopProgressRetry() {
@@ -695,29 +653,6 @@ export default {
   handleIncomingMessage(raw) {
     var message = protocol.decode(raw)
     if (!message) {
-      return
-    }
-    if (message.type === 'rest-sync') {
-      this.syncRestAlert(message.id)
-      return
-    }
-    if (message.type === 'rest-fired') {
-      var alert = message.payload || {}
-      if (protocol.progressMatchesPlan(alert, WORKOUT) &&
-          alert.exerciseIndex === this.exerciseIndex && alert.setIndex === this.setIndex &&
-          alert.restRevision === this.restAlertRevision && alert.deadlineAt === this.restEndAt &&
-          this.phoneAlertRevision !== alert.restRevision) {
-        this.phoneAlertRevision = alert.restRevision
-        this.saveState()
-      }
-      return
-    }
-    if (message.type === 'plan-receipt') {
-      var receipt = message.payload || {}
-      if (this.replyTarget && receipt.replyTo === this.replyTarget && receipt.status === this.replyStatus) {
-        this.stopPlanReply()
-        this.connectionLabel = '双向已通'
-      }
       return
     }
     if (message.type === 'plan') {
@@ -840,7 +775,6 @@ export default {
       this.connectionLabel = '收到进度'
     }
     if (this.completedRecords.length !== previousCompleted || this.screen !== previousScreen) {
-      this.syncRestAlert()
       HAPTICS.pulse('short')
     }
     this.savePhoneProgress(progress)
@@ -914,8 +848,6 @@ export default {
 
   stopPlanReply() {
     this.replySequence++
-    this.replyTarget = ''
-    this.replyStatus = ''
     if (this.replyTimer !== null) {
       clearTimeout(this.replyTimer)
       this.replyTimer = null
@@ -927,7 +859,6 @@ export default {
     var page = this
     var sequence = this.replySequence
     var target = String(replyTo || '')
-    var expectsReceipt = !!target && this.receiptRequest === target
     var payload = {
       replyTo: target,
       workoutId: String(plan && plan.id || ''),
@@ -938,50 +869,25 @@ export default {
       currentWorkoutId: String(WORKOUT.id || ''),
       currentRevision: String(WORKOUT.revision || '')
     }
-    if (expectsReceipt) {
-      payload.confirmAck = true
-      this.replyTarget = target
-      this.replyStatus = payload.status
-    }
-    this.connectionLabel = status === 'deferred' ? '计划暂存' : '收到计划'
-    var attempts = 0
-    function transmit() {
-      if (page.destroyed || page.replySequence !== sequence) {
-        return
-      }
-      var attempt = ++attempts
-      var failed = false
-      function schedule() {
-        if (!page.pageVisible || page.replyTimer !== null || page.replySequence !== sequence) {
-          return
-        }
-        page.replyTimer = setTimeout(function() {
-          if (page.replySequence !== sequence || page.destroyed || !page.pageVisible) {
-            return
-          }
-          page.replyTimer = null
-          if (attempts < 3) {
-            transmit()
-          } else if (!failed && expectsReceipt) {
-            page.connectionLabel = '手机未回'
-          }
-        }, 1600)
-      }
+    var label = status === 'deferred' ? '计划暂存' : '收到计划'
+    this.connectionLabel = label
+    function transmit(attempt) {
+      if (page.destroyed || page.replySequence !== sequence) return
+      page.replyTimer = null
       page.sendEnvelope('ack', payload, function(ok, code) {
-        if (page.replySequence !== sequence || attempt !== attempts || page.destroyed) {
+        if (page.destroyed || page.replySequence !== sequence) return
+        if (ok) {
+          if (attempt > 1) page.connectionLabel = label
           return
         }
-        if (!ok) {
-          failed = true
-          page.reportSendFailure(code)
-          if (attempts < 3) schedule()
-        } else if (!expectsReceipt) {
-          page.connectionLabel = status === 'deferred' ? '计划暂存' : '收到计划'
+        page.reportSendFailure(code)
+        // Only retry an explicit transport failure. A plan ACK ends the exchange.
+        if (page.pageVisible && attempt < 3) {
+          page.replyTimer = setTimeout(function() { transmit(attempt + 1) }, 1600)
         }
       })
-      if (expectsReceipt) schedule()
     }
-    transmit()
+    transmit(1)
   },
 
   installIncomingPlan(plan, replyTo) {
@@ -1046,11 +952,7 @@ export default {
     var trackedId = same ? this.planReplyTo
       : (protocol.samePlan(this.pendingPlan, plan) ? this.pendingPlanReplyTo : '')
     this.stopPlanReply()
-    if (replaceActive && payload.confirmAck !== true && trackedId && trackedId === this.receiptRequest) {
-      replyTo = trackedId
-    } else {
-      this.receiptRequest = payload.confirmAck === true ? String(replyTo || '') : ''
-    }
+    if (replaceActive && trackedId) replyTo = trackedId
     if (same) {
       this.planReplyTo = String(replyTo || '')
       if (this.planAckPending) {
@@ -1226,7 +1128,6 @@ export default {
 
     if (!exercise.warmup) {
       this.screen = 'rir'
-      this.syncRestAlert()
       this.saveState()
       HAPTICS.pulse('short')
       return
@@ -1290,8 +1191,6 @@ export default {
     this.pendingSetIndex = next.setIndex
     this.prepareRestScreen()
     this.screen = 'rest'
-    this.advanceRestAlert()
-    this.syncRestAlert()
     var that = this
     this.saveState(function(saved) {
       if (saved) {
@@ -1330,11 +1229,9 @@ export default {
     }
 
     this.restEndNotified = true
-    this.syncRestAlert(undefined, true)
     var that = this
     this.saveState(function() {
-      if (that.screen === 'rest' && that.restEndAt === endAt && that.restEndNotified &&
-          that.phoneAlertRevision !== that.restAlertRevision) {
+      if (that.screen === 'rest' && that.restEndAt === endAt && that.restEndNotified) {
         HAPTICS.pulse('long')
       }
     })
@@ -1360,10 +1257,6 @@ export default {
 
   clearRest() {
     this.stopRestTimer()
-    if (this.restEndAt > 0) {
-      this.advanceRestAlert()
-      this.syncRestAlert(undefined, true)
-    }
     this.restEndAt = 0
     this.restRemaining = 0
     this.restEndNotified = false
@@ -1395,10 +1288,8 @@ export default {
 
     this.restEndAt = Math.max(now, baseEnd + deltaSeconds * 1000)
     this.restEndNotified = false
-    this.advanceRestAlert()
     this.startRestTimer()
     if (this.restRemaining > 0) {
-      this.syncRestAlert()
       this.saveState()
     }
   },
@@ -1443,7 +1334,6 @@ export default {
     this.pendingSetIndex = record.setIndex
     this.loadCurrentSet(record.actualWeight, record.actualReps)
     this.markProgressDirty()
-    this.syncRestAlert()
     this.refreshDoneStatus()
     HAPTICS.pulse('short')
     var that = this
@@ -1459,7 +1349,6 @@ export default {
     this.completionConfirmed = false
     this.completionSynced = false
     this.screen = 'complete'
-    this.syncRestAlert(undefined, true)
     this.refreshDoneStatus()
     var that = this
     this.saveState(function(saved) {
