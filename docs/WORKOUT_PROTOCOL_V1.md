@@ -165,6 +165,12 @@ General acknowledgement for plan or control messages. Plan delivery uses the fol
 
 `status` is `accepted` or `deferred`. A deferred acknowledgement may use `reason: "active-session"` when the previous workout is still being performed, or `reason: "sync-pending"` when previous local progress still needs acknowledgement. Older clients that omit `status` are interpreted as accepted for compatibility.
 
+### `plan-receipt` — phone -> wearable
+
+A phone can request a round trip by including `confirmAck: true` in a plan. A supporting band echoes that flag and the plan ID in its `ack`. The phone matches the workout and the original message ID, then echoes the ACK's `replyTo` and `status` in a `plan-receipt`. The receipt ends this exchange. Only a matching `progress-ack` can clear pending training data.
+
+While visible, the band retries an unanswered ACK up to twice at 1.6 second intervals, using a fresh envelope ID and the original `replyTo`. A new plan or a page or connection close cancels retries. With older phones the band only retries an explicit send failure. A valid incoming workout message can restore the reply path before the connection-open notification arrives.
+
 ### Optional rest alert messages
 
 - `rest-state` carries the current timer to Android on entry, adjustment, cancellation, visibility changes, and reconnect. The payload includes the workout identity, zero-based completed exercise and set indices, the exercise ID, the Band's `deadlineAt` and `sentAt` in milliseconds, a persisted `restRevision`, the timer state (`resting`, `canceled`, or `idle`), and the visibility and active-training flags. The envelope `id` identifies a particular event. A timer change advances its revision. Visibility changes and resync preserve the timer revision.

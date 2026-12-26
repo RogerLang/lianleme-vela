@@ -4,14 +4,16 @@
 
 ## 当前基线
 
-当前版本为 **0.4.9**（versionCode 22）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.9 仍需真机验收。
+当前版本为 **0.4.10**（versionCode 23）。最近完成 Xiaomi Smart Band 9 Pro 真机验收的版本为 **0.4.5**（versionCode 18）。0.4.10 仍需真机验收。
 
 ```text
-versionName 0.4.9
-versionCode 22
+versionName 0.4.10
+versionCode 23
 package io.github.rogerlang.lianleme
 minPlatformVersion 1200
 ```
+
+0.4.10 修复手环先收到计划、后收到连接通知时漏发回执的问题。配合 Android 0.9.5，手环收到相同计划也会显示“收到计划”。手机确认收到回执后显示“双向已通”。手环最多补发两次，超时或失败时会显示对应状态。重发同一计划会保留已经完成的组。组记录仍以对应的进度回执为准。
 
 0.4.9 修复上次训练缺少手机回执时，重新打开应用仍停在“训练完成”、无法接收新计划的问题。已确认完成的记录会单独暂存并继续补发。尚未确认时，收到新计划后仍可撤销最后一组，也可点“完成”保存并切换。手环存储失败时保留旧训练，允许重试。
 

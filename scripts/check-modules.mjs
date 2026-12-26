@@ -667,6 +667,95 @@ test('interrupted handoff reuses the saved finish and never overwrites unreadabl
   assert.equal(JSON.parse(storageData.get(completionsKey)).length, 1)
 })
 
+test('a valid plan restores the return path before open without echoing hello', () => {
+  const { band, conn, sent } = startSession()
+  conn.onerror({ code: 1006 })
+  conn.onmessage({ data: 'not-json' })
+  assert.equal(band.connectionReady, false)
+  const plan = protocol.envelope('plan', restPlan)
+  conn.onmessage({ data: JSON.stringify(plan) })
+  assert.equal(band.connectionReady, true)
+  assert.equal(band.connectionLabel, '收到计划')
+  assert.deepEqual(sent.map(m => m.type), ['ack'])
+  assert.equal(sent[0].payload.replyTo, plan.id)
+  assert.equal(sent[0].payload.confirmAck, undefined)
+})
+
+test('a lost plan ACK retries twice without resetting sets or accepting a stale receipt', () => {
+  const timers = []
+  const { band, conn, sent } = startSession({ timeout(fn, delay) {
+    if (delay === 1600) timers.push(fn)
+    return 1
+  } })
+  band.finishCurrentSet(2)
+  const original = band.progressUpdatedAt
+  const plan = protocol.envelope('plan', { ...restPlan, confirmAck: true })
+  const reply = (id, status) => conn.onmessage({ data: protocol.envelope('plan-receipt', { replyTo: id, status }) })
+  conn.onmessage({ data: plan })
+  const acks = () => sent.filter(m => m.type === 'ack')
+  assert.equal(acks()[0].payload.confirmAck, true)
+  reply('old', 'accepted')
+  reply(plan.id, 'deferred')
+  assert.equal(band.connectionLabel, '收到计划')
+  for (let i = 0; i < 3; i++) timers.shift()()
+  assert.equal(acks().length, 3)
+  assert.equal(new Set(acks().map(m => m.id)).size, 3)
+  assert.equal(band.connectionLabel, '手机未回')
+  assert.equal(timers.length, 0)
+  reply(plan.id, 'accepted')
+  assert.equal(band.connectionLabel, '双向已通')
+  assert.equal(band.syncPending, true)
+  assert.equal(band.completedSets, 1)
+  assert.equal(band.progressUpdatedAt, original)
+})
+
+test('new plans, early receipts and hide invalidate retry timers and late failures', () => {
+  const timers = []
+  const { band, conn } = startSession({ timeout(fn) { timers.push(fn); return timers.length } })
+  const attempts = []
+  conn.send = options => attempts.push(options)
+  const first = protocol.envelope('plan', { ...restPlan, confirmAck: true })
+  const second = protocol.envelope('plan', { ...restPlan, confirmAck: true })
+  conn.onmessage({ data: first })
+  conn.onmessage({ data: second })
+  conn.onmessage({ data: protocol.envelope('plan-receipt', { replyTo: second.id, status: 'accepted' }) })
+  attempts[0].fail('old', 204)
+  attempts[1].fail('late', 204)
+  for (const fn of timers.splice(0)) fn()
+  assert.equal(attempts.length, 2)
+  assert.equal(band.connectionLabel, '双向已通')
+  conn.onmessage({ data: first })
+  band.onHide()
+  const count = attempts.length
+  for (const fn of timers.splice(0)) fn()
+  assert.equal(attempts.length, count)
+})
+
+test('a transport timeout is visible and retries even with a legacy phone', () => {
+  const timers = []
+  const { band, conn } = startSession({ timeout(fn) { timers.push(fn); return timers.length } })
+  let count = 0
+  conn.send = ({ success, fail }) => ++count === 1 ? fail('timeout', 204) : success()
+  conn.onmessage({ data: protocol.envelope('plan', restPlan) })
+  assert.equal(band.connectionLabel, '回传超时')
+  timers.shift()()
+  assert.equal(band.connectionLabel, '收到计划')
+  assert.equal(count, 2)
+  assert.equal(timers.length, 0)
+})
+
+test('a throwing send cannot interrupt RIR persistence or its progress retry', () => {
+  const { band, conn } = startSession()
+  conn.send = () => { throw Error('connection unavailable') }
+  band.completeSet()
+  band.selectRir2()
+  assert.equal(band.screen, 'rest')
+  assert.equal(band.connectionLabel, '回传失败')
+  assert.equal(band.syncPending, true)
+  assert.notEqual(band.progressRetryTimer, null)
+  assert.equal(JSON.parse(storageData.get(restStateKey)).completedRecords[0].actualRir, 2)
+})
+
 test('late connection probes cannot undo a more recent open or close', () => {
   let probe
   let ready = 0
