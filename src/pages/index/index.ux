@@ -154,9 +154,12 @@
           <div if="{{ canUndo && !completionConfirmed }}" class="half-action complete-half-action dark-half-action" onclick="undoLastSet">
             <text class="half-action-text dark-half-action-text">撤销最后一组</text>
           </div>
+          <div elif="{{ completionConfirmed && connectionReady }}" class="half-action complete-half-action dark-half-action" onclick="sendHelloAndProgress">
+            <text class="half-action-text dark-half-action-text">重新同步</text>
+          </div>
           <div else class="half-spacer"></div>
           <div class="half-action complete-half-action light-half-action" onclick="confirmWorkoutComplete">
-            <text class="half-action-text light-half-action-text">{{ completionConfirmed ? '退出' : '完成' }}</text>
+            <text class="half-action-text light-half-action-text">{{ archiveFailed ? '重试切换' : (completionConfirmed ? '退出' : '完成') }}</text>
           </div>
         </div>
       </div>
@@ -184,8 +187,9 @@ import hapticsFactory from '../../common/workout-haptics.js'
 var PLAN_KEY = 'lianleme.workout.plan.v1'
 var STATE_KEY = 'lianleme.workout.state.v3'
 var STATE_VERSION = 3
-var APP_VERSION = '0.4.8'
+var APP_VERSION = '0.4.9'
 var PROGRESS_RETRY_MS = 2500
+var COMPLETION_RETRY_MS = 15000
 
 var WORKOUT = runtime.demoWorkout()
 var STORE = storeFactory.create(storage, {
@@ -234,6 +238,9 @@ export default {
     nextPrescription: '',
     restTimer: null,
     progressRetryTimer: null,
+    completionRetryTimer: null,
+    archiving: false,
+    archiveFailed: false,
     connectionReady: false,
     connectionLabel: '离线',
     completionConfirmed: false,
@@ -283,6 +290,7 @@ export default {
     }
     this.stopRestTimer()
     this.stopProgressRetry()
+    this.stopCompletionRetry()
     this.syncRestAlert()
     this.saveState()
   },
@@ -307,7 +315,11 @@ export default {
       }
       WORKOUT = plan
       that.totalSets = runtime.countSets(WORKOUT)
-      that.restoreState()
+      STORE.loadCompletions(function() {
+        if (!that.destroyed) {
+          that.restoreState()
+        }
+      })
     })
   },
 
@@ -423,6 +435,7 @@ export default {
         if (that.planAckPending) {
           that.planAckPending = false
           that.sendPlanAck(plan, 'accepted', that.planReplyTo, '')
+          that.retryCompletion()
           HAPTICS.pulse('short')
         }
       }
@@ -465,6 +478,7 @@ export default {
     this.lastPhoneUpdatedAt = 0
     this.savedProgressAt = this.progressUpdatedAt
     this.completionSaving = false
+    this.archiveFailed = false
     this.saveFailed = false
     this.refreshDoneStatus()
     this.loadCurrentSet()
@@ -480,6 +494,7 @@ export default {
         that.connectionReady = ready
         if (!ready) {
           that.stopProgressRetry()
+          that.stopCompletionRetry()
         }
         that.refreshConnectionLabels()
       },
@@ -501,6 +516,16 @@ export default {
     if (this.saveFailed) {
       this.doneStatusTitle = '手环保存失败'
       this.doneStatusDetail = '点完成重试'
+      return
+    }
+    if (this.archiveFailed) {
+      this.doneStatusTitle = '暂存失败'
+      this.doneStatusDetail = '保留旧记录，点重试切换'
+      return
+    }
+    if (this.pendingPlan && !this.completionConfirmed && this.syncPending) {
+      this.doneStatusTitle = '已收到新计划'
+      this.doneStatusDetail = '点完成保留记录并切换'
       return
     }
     if (this.completionSynced) {
@@ -533,6 +558,30 @@ export default {
     })
     this.publishProgress()
     this.syncRestAlert()
+    this.retryCompletion()
+  },
+
+  stopCompletionRetry() {
+    if (this.completionRetryTimer !== null) {
+      clearTimeout(this.completionRetryTimer)
+      this.completionRetryTimer = null
+    }
+  },
+
+  retryCompletion() {
+    this.stopCompletionRetry()
+    if (!this.pageVisible || !this.connectionReady || this.destroyed) {
+      return
+    }
+    var progress = STORE.nextCompletion(WORKOUT)
+    if (!progress) {
+      return
+    }
+    this.sendEnvelope('progress', progress)
+    var that = this
+    this.completionRetryTimer = setTimeout(function() {
+      that.retryCompletion()
+    }, COMPLETION_RETRY_MS)
   },
 
   advanceRestAlert() {
@@ -644,6 +693,7 @@ export default {
   },
 
   applyProgressAck(payload) {
+    STORE.acknowledgeCompletion(payload)
     if (!protocol.progressMatchesPlan(payload, WORKOUT)) {
       return
     }
@@ -654,6 +704,7 @@ export default {
     this.syncPending = false
     this.stopProgressRetry()
     this.lastAckUpdatedAt = ackAt
+    this.archiveFailed = false
     if (this.screen === 'complete') {
       this.completionSynced = true
     }
@@ -796,16 +847,37 @@ export default {
   },
 
   tryApplyPendingPlan() {
-    if (!this.pendingPlan) {
+    if (!this.pendingPlan || this.hasActiveLocalSession() || this.completionSaving || this.archiving) {
       return false
     }
-    var unsyncedLocalSession = this.syncPending && WORKOUT.id && WORKOUT.revision
-    if (this.hasActiveLocalSession() || unsyncedLocalSession) {
+    if (!this.syncPending || !WORKOUT.id || !WORKOUT.revision) {
+      this.installIncomingPlan(this.pendingPlan, this.pendingPlanReplyTo)
+      return true
+    }
+    // A pending finish may move out of the live session only after the user has
+    // confirmed it and a separate, recoverable copy has been written.
+    if (this.screen !== 'complete' || !this.completionConfirmed || this.saveFailed ||
+        this.planAckPending || this.savedProgressAt !== this.progressUpdatedAt) {
       return false
     }
-    var plan = this.pendingPlan
-    var replyTo = this.pendingPlanReplyTo
-    this.installIncomingPlan(plan, replyTo)
+    var that = this
+    var previous = WORKOUT
+    var progress = protocol.progressPayload(previous, this.currentStateSnapshot())
+    this.archiving = true
+    STORE.retainCompletion(progress, function(saved) {
+      that.archiving = false
+      if (that.destroyed || WORKOUT !== previous || !that.pendingPlan ||
+          that.screen !== 'complete' || !that.completionConfirmed ||
+          that.progressUpdatedAt !== progress.updatedAt) {
+        return
+      }
+      that.archiveFailed = !saved && that.syncPending
+      if (that.archiveFailed) {
+        that.refreshDoneStatus()
+        return
+      }
+      that.installIncomingPlan(that.pendingPlan, that.pendingPlanReplyTo)
+    })
     return true
   },
 
@@ -832,13 +904,21 @@ export default {
       return
     }
 
+    if (STORE.hasCompletion(plan)) {
+      // A replay of a retired plan is not a new workout.
+      this.sendPlanAck(plan, 'deferred', replyTo, 'sync-pending')
+      return
+    }
     var activeLocalSession = this.hasActiveLocalSession()
     var unsyncedLocalSession = this.syncPending && WORKOUT.id && WORKOUT.revision
-    if (activeLocalSession || unsyncedLocalSession) {
+    if (activeLocalSession || unsyncedLocalSession || this.archiving || this.completionSaving) {
       this.pendingPlan = plan
       this.pendingPlanReplyTo = String(replyTo || '')
       this.sendPlanAck(plan, 'deferred', replyTo, activeLocalSession ? 'active-session' : 'sync-pending')
-      this.publishProgress()
+      this.refreshDoneStatus()
+      if (!this.tryApplyPendingPlan() && !this.archiving) {
+        this.publishProgress()
+      }
       return
     }
 
@@ -1219,7 +1299,7 @@ export default {
   terminateAfterSave() {
     var that = this
     setTimeout(function() {
-      if (that.destroyed || that.screen !== 'complete' || !that.completionConfirmed) {
+      if (that.destroyed || that.archiving || that.archiveFailed || that.screen !== 'complete' || !that.completionConfirmed) {
         return
       }
       try {
@@ -1231,11 +1311,13 @@ export default {
   },
 
   confirmWorkoutComplete() {
-    if (this.screen !== 'complete' || this.completionSaving) {
+    if (this.screen !== 'complete' || this.completionSaving || this.archiving) {
       return
     }
     if (this.completionConfirmed && !this.saveFailed) {
-      this.terminateAfterSave()
+      if (!this.tryApplyPendingPlan()) {
+        this.terminateAfterSave()
+      }
       return
     }
     this.completionSaving = true
@@ -1248,6 +1330,9 @@ export default {
       }
       if (!saved) {
         that.completionConfirmed = false
+        return
+      }
+      if (that.tryApplyPendingPlan()) {
         return
       }
       if (!that.completionSynced) {

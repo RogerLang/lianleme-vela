@@ -56,43 +56,153 @@ function create(storage, options) {
   var writes = []
   var planSaved = true
 
-  function writeNext() {
-    var item = writes[0]
-    function finish(saved) {
-      try {
-        if (typeof item.onSaved === 'function') {
-          item.onSaved(saved)
-        }
-      } finally {
-        writes.shift()
-        if (writes.length) {
-          writeNext()
-        }
+  function finishWrite(onSaved, saved) {
+    try {
+      if (typeof onSaved === 'function') {
+        onSaved(saved)
+      }
+    } finally {
+      writes.shift()
+      if (writes.length) {
+        writes[0]()
       }
     }
+  }
+
+  function persist(key, value, onSaved) {
     // A failed plan must not orphan its state or overwrite the previous workout.
-    if (item.key === stateKey && !planSaved) {
-      finish(false)
+    if (key === stateKey && !planSaved) {
+      finishWrite(onSaved, false)
       return
     }
     storage.set({
-      key: item.key,
-      value: item.value,
+      key: key,
+      value: value,
       success: function() {
-        finish(true)
+        finishWrite(onSaved, true)
       },
       fail: function(data, code) {
         console.log('Vela workout save failed: ' + code)
-        finish(false)
+        finishWrite(onSaved, false)
       }
     })
   }
 
-  function enqueue(key, value, onSaved) {
-    writes.push({ key: key, value: JSON.stringify(value), onSaved: onSaved })
+  function queueWrite(write) {
+    writes.push(write)
     if (writes.length === 1) {
-      writeNext()
+      write()
     }
+  }
+
+  function enqueue(key, value, onSaved) {
+    var snapshot = JSON.stringify(value)
+    queueWrite(function() { persist(key, snapshot, onSaved) })
+  }
+
+  // Use a separate key so a plan write or a restart cannot orphan an unacknowledged finish.
+  var completionsKey = 'lianleme.workout.completions.v1'
+  var completions = null
+  var cursor = 0
+
+  function loadCompletions(onDone) {
+    storage.get({
+      key: completionsKey,
+      default: '',
+      success: function(data) {
+        try {
+          var rows = data ? JSON.parse(data) : []
+          if (Array.isArray(rows) && rows.every(function(row) {
+            return row && row.workoutId && row.revision && row.status === 'complete' &&
+              row.updatedAt > 0 && Array.isArray(row.completedRecords)
+          })) {
+            completions = rows
+          }
+        } catch (error) {
+          console.log('Vela pending completions parse failed')
+        }
+        onDone()
+      },
+      fail: function(data, code) {
+        console.log('Vela pending completions read failed: ' + code)
+        onDone()
+      }
+    })
+  }
+
+  function sameWorkout(row, plan) {
+    return row.workoutId === plan.id && row.revision === plan.revision &&
+      String(row.planId || '') === String(plan.planId || '')
+  }
+
+  function hasCompletion(plan) {
+    return completions && completions.some(function(row) { return sameWorkout(row, plan) })
+  }
+
+  function nextCompletion(current) {
+    // Rotate retries so one missing ACK cannot starve a later finish.
+    for (var i = 0; completions && i < completions.length; i++) {
+      cursor = cursor % completions.length
+      var row = completions[cursor++]
+      if (!sameWorkout(row, current)) {
+        return row
+      }
+    }
+    return null
+  }
+
+  function sameSnapshot(row, ack) {
+    return row.workoutId === ack.workoutId && row.revision === ack.revision &&
+      String(row.planId || '') === String(ack.planId || '') && row.updatedAt === Number(ack.updatedAt)
+  }
+
+  function updateCompletions(change, onSaved) {
+    // Compute from the last successful write, even when a late ACK races the next finish.
+    function applyChange() {
+      if (!completions) {
+        finishWrite(onSaved, false)
+        return
+      }
+      var next = change(completions)
+      if (next === completions) {
+        finishWrite(onSaved, true)
+        return
+      }
+      persist(completionsKey, JSON.stringify(next), function(saved) {
+        if (saved) {
+          completions = next
+        }
+        if (onSaved) {
+          onSaved(saved)
+        }
+      })
+    }
+    queueWrite(function() {
+      if (completions) {
+        applyChange()
+      } else {
+        loadCompletions(applyChange)
+      }
+    })
+  }
+
+  function retainCompletion(progress, onSaved) {
+    updateCompletions(function(rows) {
+      if (rows.some(function(row) { return sameSnapshot(row, progress) })) {
+        return rows
+      }
+      return rows.concat([progress])
+    }, onSaved)
+  }
+
+  function acknowledgeCompletion(ack) {
+    if (!ack || !(Number(ack.updatedAt) > 0) || !completions || (!completions.length && !writes.length)) {
+      return
+    }
+    updateCompletions(function(rows) {
+      var next = rows.filter(function(row) { return !sameSnapshot(row, ack) })
+      return next.length === rows.length ? rows : next
+    })
   }
 
   function saveState(state, onSaved) {
@@ -111,6 +221,11 @@ function create(storage, options) {
   return {
     loadPlan: loadPlan,
     loadState: loadState,
+    loadCompletions: loadCompletions,
+    retainCompletion: retainCompletion,
+    nextCompletion: nextCompletion,
+    hasCompletion: hasCompletion,
+    acknowledgeCompletion: acknowledgeCompletion,
     saveState: saveState,
     savePlan: savePlan
   }
