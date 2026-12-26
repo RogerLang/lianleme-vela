@@ -246,8 +246,6 @@ function stateSnapshot(workout, state, stateVersion) {
     completedRecords: state.completedRecords.slice(0),
     restEndAt: state.restEndAt,
     restEndNotified: state.restEndNotified === true,
-    restAlertRevision: state.restAlertRevision,
-    phoneAlertRevision: state.phoneAlertRevision,
     completionConfirmed: state.completionConfirmed,
     completionSynced: state.completionSynced,
     updatedAt: state.progressUpdatedAt || nowMs(),

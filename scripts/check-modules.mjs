@@ -734,7 +734,7 @@ test('Android can replace an unfinished workout after a deferred plan without a 
   band.finishRest()
   const previous = band.currentStateSnapshot()
   const receive = envelope => conn.onmessage({ data: JSON.stringify(envelope) })
-  const request = protocol.envelope('plan', { ...nextPlan, planId: 'back', confirmAck: true })
+  const request = protocol.envelope('plan', { ...nextPlan, planId: 'back' })
   const replace = protocol.envelope('plan', replacePlan)
   const replies = () => sent.filter(m => m.type === 'ack').map(m => m.payload)
   receive(request)
@@ -751,12 +751,8 @@ test('Android can replace an unfinished workout after a deferred plan without a 
   assert.equal(JSON.parse(storageData.get(planKey)).handoffPolicy, undefined)
   assert.equal(replies().at(-1).status, 'accepted')
   assert.equal(replies().at(-1).replyTo, request.id)
-  assert.equal(replies().at(-1).confirmAck, true)
+  assert.equal(replies().at(-1).confirmAck, undefined)
   assert.equal(band.connectionLabel, '收到计划')
-  receive(protocol.envelope('plan-receipt', { replyTo: request.id, status: 'deferred' }))
-  assert.equal(band.connectionLabel, '收到计划')
-  receive(protocol.envelope('plan-receipt', { replyTo: request.id, status: 'accepted' }))
-  assert.equal(band.connectionLabel, '双向已通')
   band.finishCurrentSet(3)
   receive(replace)
   band.applyProgressAck({ ...identity, updatedAt: previous.progressUpdatedAt })
@@ -785,10 +781,7 @@ test('only an explicit replacement cancels a rest or RIR picker and it cannot re
     assert.equal(ack.replyTo, 'active')
     assert.equal(ack.status, 'accepted')
     assert.equal(ack.confirmAck, undefined)
-    if (screen === 'rest') {
-      assert.ok(sent.some(m => m.type === 'rest-state' && m.payload.state === 'canceled' &&
-        m.payload.workoutId === restPlan.id))
-    }
+    assert.equal(sent.some(m => m.type === 'rest-state'), false)
   }
 })
 
@@ -808,7 +801,7 @@ test('a replacement waits for durable storage and keeps the tracked receipt acro
   storage.finish()
   assert.equal(accepted().length, 1)
   assert.equal(accepted()[0].payload.replyTo, 'tracked')
-  assert.equal(accepted()[0].payload.confirmAck, true)
+  assert.equal(accepted()[0].payload.confirmAck, undefined)
 })
 
 test('replacement cannot skip finish confirmation or reset a duplicate completed workout', () => {
@@ -917,7 +910,7 @@ test('a valid plan restores the return path before open without echoing hello', 
   assert.equal(sent[0].payload.confirmAck, undefined)
 })
 
-test('a lost plan ACK retries twice without resetting sets or accepting a stale receipt', () => {
+test('one plan ACK ends the exchange even for an older phone requesting an extra receipt', () => {
   const timers = []
   const { band, conn, sent } = startSession({ timeout(fn, delay) {
     if (delay === 1600) timers.push(fn)
@@ -926,45 +919,34 @@ test('a lost plan ACK retries twice without resetting sets or accepting a stale 
   band.finishCurrentSet(2)
   const original = band.progressUpdatedAt
   const plan = protocol.envelope('plan', { ...restPlan, confirmAck: true })
-  const reply = (id, status) => conn.onmessage({ data: protocol.envelope('plan-receipt', { replyTo: id, status }) })
   conn.onmessage({ data: plan })
-  const acks = () => sent.filter(m => m.type === 'ack')
-  assert.equal(acks()[0].payload.confirmAck, true)
-  reply('old', 'accepted')
-  reply(plan.id, 'deferred')
-  assert.equal(band.connectionLabel, '收到计划')
-  for (let i = 0; i < 3; i++) timers.shift()()
-  assert.equal(acks().length, 3)
-  assert.equal(new Set(acks().map(m => m.id)).size, 3)
-  assert.equal(band.connectionLabel, '手机未回')
+  const acks = sent.filter(m => m.type === 'ack')
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].payload.replyTo, plan.id)
+  assert.equal(acks[0].payload.confirmAck, undefined)
   assert.equal(timers.length, 0)
-  reply(plan.id, 'accepted')
-  assert.equal(band.connectionLabel, '双向已通')
+  conn.onmessage({ data: protocol.envelope('plan-receipt', { replyTo: plan.id, status: 'accepted' }) })
   assert.equal(band.syncPending, true)
   assert.equal(band.completedSets, 1)
   assert.equal(band.progressUpdatedAt, original)
 })
 
-test('new plans, early receipts and hide invalidate retry timers and late failures', () => {
+test('new plans and hide invalidate failed ACK retries and late failures', () => {
   const timers = []
   const { band, conn } = startSession({ timeout(fn) { timers.push(fn); return timers.length } })
   const attempts = []
   conn.send = options => attempts.push(options)
-  const first = protocol.envelope('plan', { ...restPlan, confirmAck: true })
-  const second = protocol.envelope('plan', { ...restPlan, confirmAck: true })
-  conn.onmessage({ data: first })
-  conn.onmessage({ data: second })
-  conn.onmessage({ data: protocol.envelope('plan-receipt', { replyTo: second.id, status: 'accepted' }) })
+  const plan = () => conn.onmessage({ data: protocol.envelope('plan', restPlan) })
+  plan()
+  plan()
   attempts[0].fail('old', 204)
+  assert.equal(timers.length, 0)
+  assert.equal(band.connectionLabel, '收到计划')
   attempts[1].fail('late', 204)
-  for (const fn of timers.splice(0)) fn()
-  assert.equal(attempts.length, 2)
-  assert.equal(band.connectionLabel, '双向已通')
-  conn.onmessage({ data: first })
+  assert.equal(timers.length, 1)
   band.onHide()
-  const count = attempts.length
-  for (const fn of timers.splice(0)) fn()
-  assert.equal(attempts.length, count)
+  timers[0]()
+  assert.equal(attempts.length, 2)
 })
 
 test('a transport timeout is visible and retries even with a legacy phone', () => {
@@ -1021,25 +1003,51 @@ test('hiding stops progress timers and destroying stops late interconnect writes
   const count = sent.length
   conn.onclose()
   conn.onopen()
-  conn.onmessage({ data: protocol.envelope('rest-sync', {}) })
+  conn.onmessage({ data: protocol.envelope('plan', restPlan) })
   assert.equal(sent.length, count)
 })
 
-test('shortening to zero sends only a cancellation and phone-fired rests do not buzz twice', () => {
+test('completing a set sends only the durable progress snapshot, including RIR', () => {
+  const { band, sent, conn } = startSession()
+  band.completeSet()
+  assert.equal(band.screen, 'rir')
+  assert.equal(sent.length, 0)
+  band.selectRir2()
+  assert.deepEqual(sent.map(m => m.type), ['progress'])
+  assert.equal(sent[0].payload.completedRecords[0].actualRir, 2)
+  assert.equal(band.syncPending, true)
+  sent.length = 0
+  conn.onmessage({ data: protocol.envelope('rest-sync', {}) })
+  band.increaseRest()
+  band.decreaseRest()
+  assert.equal(sent.length, 0)
+  conn.onclose()
+  conn.onopen()
+  assert.deepEqual(sent.map(m => m.type), ['hello', 'progress'])
+  assert.equal(sent[1].payload.updatedAt, band.progressUpdatedAt)
+  band.applyProgressAck({ ...identity, updatedAt: band.progressUpdatedAt })
+  assert.equal(band.syncPending, false)
+  band.finishRest()
+  assert.equal(sent.some(m => m.type === 'rest-state'), false)
+})
+
+test('a legacy phone alert cannot silence local vibration or trigger an extra timer message', () => {
   const { band, sent, conn } = startSession()
   band.finishCurrentSet(2)
-  const rest = sent.find(m => m.type === 'rest-state' && m.payload.state === 'resting')
   const before = restVibrations
   band.onHide()
-  conn.onmessage({ data: protocol.envelope('rest-fired', rest.payload) })
+  conn.onmessage({ data: protocol.envelope('rest-fired', {
+    ...identity, exerciseIndex: 0, setIndex: 0, restRevision: now, deadlineAt: band.restEndAt
+  }) })
   now += 90000
   band.onShow()
-  assert.equal(restVibrations, before)
-  band.increaseRest()
-  sent.length = 0
-  band.decreaseRest()
-  assert.deepEqual(sent.filter(m => m.type === 'rest-state').map(m => m.payload.state), ['canceled'])
+  band.updateRestTimer()
   assert.equal(restVibrations, before + 1)
+  band.increaseRest()
+  band.decreaseRest()
+  band.updateRestTimer()
+  assert.equal(restVibrations, before + 2)
+  assert.equal(sent.some(m => m.type === 'rest-state'), false)
 })
 
 test('a sorted phone echo cannot change which set the band undoes', () => {
